@@ -19,6 +19,18 @@ enum AudioFormat: String, CaseIterable, Identifiable {
     var title: String { self == .m4a ? "M4A (AAC)" : "Best quality (Opus/WebM)" }
 }
 
+/// Everything needed to start (or retry) a download.
+struct DownloadRequest {
+    var url: String
+    var mode: DownloadMode
+    var formatID: String?
+    var formatHeight: Int?
+    var title: String?
+    var quality: VideoQuality = .best
+    var audio: AudioFormat = .m4a
+    var noPlaylist = false
+}
+
 struct DownloadItem: Identifiable {
     enum State { case starting, downloading, merging, finished, failed, cancelled }
     let id = UUID().uuidString
@@ -35,6 +47,7 @@ struct DownloadItem: Identifiable {
     var itemCount: Int?
     var files: [String] = []
     var message: String?
+    var request: DownloadRequest?
 
     var isActive: Bool { state == .starting || state == .downloading || state == .merging }
 }
@@ -116,29 +129,44 @@ final class DownloadManager {
 
     // MARK: downloads
 
-    func start(url: String, mode: DownloadMode, formatID: String? = nil, title: String? = nil,
-               quality: VideoQuality = .best, audio: AudioFormat = .m4a,
+    func start(url: String, mode: DownloadMode, formatID: String? = nil, formatHeight: Int? = nil,
+               title: String? = nil, quality: VideoQuality = .best, audio: AudioFormat = .m4a,
                noPlaylist: Bool = false) {
-        let item = DownloadItem(url: url, title: title ?? url)
+        launch(DownloadRequest(url: url, mode: mode, formatID: formatID, formatHeight: formatHeight,
+                               title: title, quality: quality, audio: audio, noPlaylist: noPlaylist))
+    }
+
+    /// Runs the same request again after a failure or cancel.
+    func retry(_ id: String) {
+        guard let request = items.first(where: { $0.id == id })?.request else { return }
+        items.removeAll { $0.id == id }
+        launch(request)
+    }
+
+    private func launch(_ request: DownloadRequest) {
+        var item = DownloadItem(url: request.url, title: request.title ?? request.url)
+        item.request = request
         items.insert(item, at: 0)
 
         var payload: [String: Any] = [
             "id": item.id,
-            "url": url,
-            "mode": mode.rawValue,
-            "max_height": quality.rawValue,
-            "audio_format": audio.rawValue,
-            "noplaylist": noPlaylist,
+            "url": request.url,
+            "mode": request.mode.rawValue,
+            "max_height": request.quality.rawValue,
+            "audio_format": request.audio.rawValue,
+            "noplaylist": request.noPlaylist,
             "custom_args": UserDefaults.standard.string(forKey: "customArgs") ?? "",
         ]
-        if let formatID { payload["format_id"] = formatID }
+        if let id = request.formatID { payload["format_id"] = id }
+        if let h = request.formatHeight { payload["format_height"] = h }
 
+        let itemID = item.id
         Task {
             do {
                 _ = try await Py.call("start_download", payload)
                 startPolling()
             } catch {
-                update(item.id) { $0.state = .failed; $0.message = error.localizedDescription }
+                update(itemID) { $0.state = .failed; $0.message = error.localizedDescription }
             }
         }
     }

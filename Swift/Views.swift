@@ -91,8 +91,7 @@ struct RootView: View {
 struct DownloadsView: View {
     @Environment(DownloadManager.self) private var manager
     @State private var urlText = ""
-    @State private var previewURL = ""
-    @State private var showPreview = false
+    @State private var preview: PreviewRequest?
     @State private var invalidLink = false
 
     private var trimmed: String { urlText.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -123,14 +122,8 @@ struct DownloadsView: View {
         .background(AppBackground())
         .navigationTitle("Downloads")
         .onChange(of: urlText) { _, _ in invalidLink = false }
-        .toolbar {
-            Button("Clear failed", systemImage: "trash") {
-                manager.items.removeAll { !$0.isActive }
-            }
-            .disabled(!manager.items.contains { !$0.isActive })
-        }
-        .sheet(isPresented: $showPreview) {
-            PreviewSheet(url: previewURL) { urlText = "" }
+        .sheet(item: $preview) { request in
+            PreviewSheet(url: request.url) { urlText = "" }
         }
     }
 
@@ -141,8 +134,7 @@ struct DownloadsView: View {
             return
         }
         invalidLink = false
-        previewURL = link
-        showPreview = true
+        preview = PreviewRequest(url: link)
     }
 
     private var inputArea: some View {
@@ -251,6 +243,19 @@ struct DownloadRow: View {
                 .font(.title2)
                 .buttonStyle(.plain)
                 .foregroundStyle(.secondary)
+        } else if item.state == .failed || item.state == .cancelled {
+            HStack(spacing: 14) {
+                if item.request != nil {
+                    Button("Try again", systemImage: "arrow.clockwise.circle.fill") { manager.retry(item.id) }
+                }
+                Button("Remove", systemImage: "xmark.circle.fill") {
+                    manager.items.removeAll { $0.id == item.id }
+                }
+            }
+            .labelStyle(.iconOnly)
+            .font(.title2)
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
         } else if item.state == .finished, let f = item.files.last {
             ShareLink(item: URL(fileURLWithPath: f))
                 .labelStyle(.iconOnly)
@@ -287,11 +292,18 @@ struct DownloadRow: View {
 
 // MARK: - Preview + choose what to download
 
+/// One opening of the preview sheet. A fresh id each time means a fresh sheet with the right link.
+struct PreviewRequest: Identifiable {
+    let id = UUID()
+    let url: String
+}
+
 struct Choice: Identifiable {
     let id: String          // yt-dlp format id
     let title: String
     let subtitle: String
     let size: Int?
+    var height: Int? = nil
 }
 
 extension FormatInfo {
@@ -459,7 +471,8 @@ struct PreviewSheet: View {
 
     private func choiceRow(_ c: Choice, info: MediaInfo) -> some View {
         Button {
-            manager.start(url: url, mode: mode, formatID: c.id, title: info.title, noPlaylist: true)
+            manager.start(url: url, mode: mode, formatID: c.id, formatHeight: c.height,
+                          title: info.title, noPlaylist: true)
             finish()
         } label: {
             HStack(spacing: 12) {
@@ -522,7 +535,7 @@ struct PreviewSheet: View {
                 if merged, let s = size { size = s + (aac?.filesize ?? 0) }
                 let subtitle = [f.ext?.uppercased(), f.codecName, merged ? "merged with audio" : nil]
                     .compactMap { $0 }.joined(separator: " · ")
-                let choice = Choice(id: f.id, title: f.heightLabel, subtitle: subtitle, size: size)
+                let choice = Choice(id: f.id, title: f.heightLabel, subtitle: subtitle, size: size, height: f.height)
                 if saveable { ok.append(choice) } else { blocked.append(choice) }
             }
         case .audio:

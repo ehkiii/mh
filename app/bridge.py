@@ -261,6 +261,7 @@ def _make_selector(a, stats):
     mode = a.get("mode")
     pinned = a.get("format_id")
     max_h = int(a.get("max_height") or 0)
+    target_h = int(a.get("format_height") or 0) or max_h
     audio_pref = a.get("audio_format") or "m4a"
 
     def selector(ctx):
@@ -288,14 +289,16 @@ def _make_selector(a, stats):
         # A format the user picked by hand
         if pinned:
             f = next((x for x in fmts if x["format_id"] == pinned), None)
-            if f is None:
+            if f is not None:
+                if _muxable_video(f) and best_aac:
+                    yield pair(f, best_aac)
+                else:
+                    stats["parts"] = {f["format_id"]: _size(f)}
+                    yield f
                 return
-            if _muxable_video(f) and best_aac:
-                yield pair(f, best_aac)
-            else:
-                stats["parts"] = {f["format_id"]: _size(f)}
-                yield f
-            return
+            # The id picked in the preview isn't offered this time (the list can differ between
+            # two requests): fall back to the best match of the same kind and height.
+            stats["fallback"] = True
 
         if mode == "audio":
             pool = (aac_pool or audio_only) if audio_pref == "m4a" else audio_only
@@ -311,7 +314,7 @@ def _make_selector(a, stats):
             pool_all += [f for f in video_only if _muxable_video(f)]
         if not pool_all:
             return
-        within = [f for f in pool_all if not max_h or (f.get("height") or 0) <= max_h]
+        within = [f for f in pool_all if not target_h or (f.get("height") or 0) <= target_h]
         if within:
             best = max(within, key=lambda f: (f.get("height") or 0, _has(f.get("acodec")), f.get("tbr") or 0))
         else:  # everything is above the requested height: take the smallest
@@ -341,6 +344,11 @@ def _no_format_message(stats, warns):
     if warns:
         msg += " yt-dlp said: " + " | ".join(w[:160] for w in warns[-3:])
     return msg
+
+
+_TRANSIENT = re.compile(
+    r"HTTP Error (?:403|408|429|5\d\d)|timed out|timeout|connection|unable to download|"
+    r"incompleteread|remote end closed|reset by peer|ssl|eof occurred", re.I)
 
 
 def _download_worker(job, opts, stats):
@@ -402,22 +410,33 @@ def _download_worker(job, opts, stats):
     # so they are turned back into exceptions below.
     opts = dict(opts, progress_hooks=[hook], logger=Log(), noprogress=True,
                 ignoreerrors="only_download")
-    try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            ret = ydl.download([job["url"]])
-        if jid in _cancelled:
-            raise RuntimeError("cancelled")
-        if ret and not files:
-            raise RuntimeError(" | ".join(errors[-2:]) or "yt-dlp reported an error")
-        if stats.get("merge") and len(files) < 2:
-            raise RuntimeError("Only one of the two streams (video, audio) was downloaded. "
-                               + " | ".join(errors[-2:]))
-        emit(type="done", files=files, merge=bool(stats.get("merge")))
-    except Exception as e:  # noqa: BLE001
-        if jid in _cancelled:
-            emit(type="cancelled")
-        else:
+    for attempt in (1, 2):
+        files.clear()
+        errors.clear()
+        stats.clear()
+        tracker["p"] = None
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                ret = ydl.download([job["url"]])
+            if jid in _cancelled:
+                raise RuntimeError("cancelled")
+            if ret and not files:
+                raise RuntimeError(" | ".join(errors[-2:]) or "yt-dlp reported an error")
+            if stats.get("merge") and len(files) < 2:
+                raise RuntimeError("Only one of the two streams (video, audio) was downloaded. "
+                                   + " | ".join(errors[-2:]))
+            emit(type="done", files=files, merge=bool(stats.get("merge")))
+            return
+        except Exception as e:  # noqa: BLE001
+            if jid in _cancelled:
+                emit(type="cancelled")
+                return
             traceback.print_exc()
+            # A flaky connection or a one-off 403: try once more from scratch (partial files resume).
+            if attempt == 1 and not files and _TRANSIENT.search(str(e)):
+                emit(type="log", text="Connection problem, trying once more…")
+                time.sleep(1.5)
+                continue
             text = f"{type(e).__name__}: {e}"
             if "Requested format is not available" in str(e) or "No video formats found" in str(e):
                 text = _no_format_message(stats, warns)
@@ -426,6 +445,7 @@ def _download_worker(job, opts, stats):
             elif warns and not errors:
                 text += " | " + " | ".join(w[:160] for w in warns[-2:])
             emit(type="error", text=text)
+            return
 
 
 @_guard
