@@ -19,6 +19,8 @@ import traceback
 import urllib.request
 import zipfile
 
+import segdl
+
 _cfg = {}
 _events = queue.Queue()
 _cancelled = set()
@@ -468,6 +470,46 @@ def start_download(a):
         opts.update(_custom_overrides(a["custom_args"]))
     threading.Thread(target=_download_worker, args=(a, opts, stats), daemon=True).start()
     return {"started": True}
+
+
+_fast_parts = {}     # job id -> temporary files of an aria2c-style download
+
+
+def _fast_worker(job):
+    jid = job["id"]
+
+    def emit(**kw):
+        _events.put({"id": jid, **kw})
+
+    try:
+        path = segdl.download(
+            job["url"], _cfg["downloads"], connections=job["connections"], emit=emit,
+            is_cancelled=lambda: jid in _cancelled, new_progress=_Progress,
+            on_part=lambda paths: _fast_parts.__setitem__(jid, paths))
+        _fast_parts.pop(jid, None)
+        emit(type="done", files=[path], merge=False)
+    except segdl.Cancelled:
+        _fast_parts.pop(jid, None)
+        emit(type="cancelled")
+    except Exception as e:  # noqa: BLE001
+        traceback.print_exc()
+        text = str(e) if isinstance(e, segdl.DownloadFailed) else f"{type(e).__name__}: {e}"
+        emit(type="error", text=text)
+
+
+@_guard
+def start_fast(a):
+    """Plain file link, downloaded over several connections at once (aria2c style)."""
+    job = {"id": a["id"], "url": a["url"].strip(), "connections": int(a.get("connections") or 8)}
+    threading.Thread(target=_fast_worker, args=(job,), daemon=True).start()
+    return {"started": True}
+
+
+@_guard
+def fast_discard(a):
+    """Delete the half-downloaded file of a failed aria2c-style job."""
+    segdl.discard(*_fast_parts.pop(a["id"], []))
+    return {"ok": True}
 
 
 @_guard

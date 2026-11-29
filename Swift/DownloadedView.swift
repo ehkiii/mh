@@ -126,7 +126,7 @@ struct DownloadedRow: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            Image(systemName: file.isAudio ? "music.note" : "film")
+            Image(systemName: file.symbol)
                 .font(.title3)
                 .foregroundStyle(Color.accentColor)
                 .frame(width: 44, height: 44)

@@ -57,15 +57,18 @@ struct GlassProgressBar: View {
 // MARK: - Root
 
 struct RootView: View {
-    enum AppTab: Hashable { case downloads, downloaded, settings }
+    enum AppTab: Hashable { case ytdlp, aria2, downloaded, settings }
 
     @Environment(DownloadManager.self) private var manager
-    @State private var tab: AppTab = .downloads
+    @State private var tab: AppTab = .ytdlp
 
     var body: some View {
         TabView(selection: $tab) {
-            Tab("Downloads", systemImage: "arrow.down.circle", value: AppTab.downloads) {
+            Tab("yt-dlp", systemImage: "arrow.down.circle", value: AppTab.ytdlp) {
                 NavigationStack { DownloadsView() }
+            }
+            Tab("aria2c", systemImage: "bolt.circle", value: AppTab.aria2) {
+                NavigationStack { FastDownloadView() }
             }
             Tab("Downloaded", systemImage: "checkmark.circle", value: AppTab.downloaded) {
                 NavigationStack { DownloadedView() }
@@ -95,6 +98,7 @@ struct DownloadsView: View {
     @State private var invalidLink = false
 
     private var trimmed: String { urlText.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var queue: [DownloadItem] { manager.items.filter { $0.kind == .ytdlp } }
 
     var body: some View {
         ScrollView {
@@ -103,7 +107,7 @@ struct DownloadsView: View {
 
                 GlassEffectContainer(spacing: 14) {
                     VStack(spacing: 14) {
-                        if manager.items.isEmpty {
+                        if queue.isEmpty {
                             VStack(spacing: 8) {
                                 Image(systemName: "tray").font(.largeTitle)
                                 Text("No active downloads").font(.headline)
@@ -113,14 +117,14 @@ struct DownloadsView: View {
                             .frame(maxWidth: .infinity)
                             .glassCard()
                         }
-                        ForEach(manager.items) { DownloadRow(item: $0) }
+                        ForEach(queue) { DownloadRow(item: $0) }
                     }
                 }
             }
             .padding()
         }
         .background(AppBackground())
-        .navigationTitle("Downloads")
+        .navigationTitle("yt-dlp")
         .onChange(of: urlText) { _, _ in invalidLink = false }
         .sheet(item: $preview) { request in
             PreviewSheet(url: request.url) { urlText = "" }
@@ -231,7 +235,7 @@ struct DownloadRow: View {
         .glassCard(tint: tint)
         .contextMenu {
             Button("Remove", systemImage: "trash", role: .destructive) {
-                manager.items.removeAll { $0.id == item.id }
+                manager.discard(item.id)
             }
         }
     }
@@ -249,7 +253,7 @@ struct DownloadRow: View {
                     Button("Try again", systemImage: "arrow.clockwise.circle.fill") { manager.retry(item.id) }
                 }
                 Button("Remove", systemImage: "xmark.circle.fill") {
-                    manager.items.removeAll { $0.id == item.id }
+                    manager.discard(item.id)
                 }
             }
             .labelStyle(.iconOnly)
@@ -264,6 +268,9 @@ struct DownloadRow: View {
 
     private var detail: String {
         var parts: [String] = []
+        if let c = item.connections {
+            parts.append(c == 1 ? "1 connection" : "\(c) connections")
+        }
         if let i = item.itemIndex, let n = item.itemCount {
             parts.append("Item \(i)/\(n)")
         } else if let p = item.part {

@@ -19,6 +19,9 @@ enum AudioFormat: String, CaseIterable, Identifiable {
     var title: String { self == .m4a ? "M4A (AAC)" : "Best quality (Opus/WebM)" }
 }
 
+/// Which engine runs a download.
+enum DownloadKind { case ytdlp, aria2 }
+
 /// Everything needed to start (or retry) a download.
 struct DownloadRequest {
     var url: String
@@ -29,6 +32,8 @@ struct DownloadRequest {
     var quality: VideoQuality = .best
     var audio: AudioFormat = .m4a
     var noPlaylist = false
+    var kind: DownloadKind = .ytdlp
+    var connections = 8
 }
 
 struct DownloadItem: Identifiable {
@@ -48,6 +53,8 @@ struct DownloadItem: Identifiable {
     var files: [String] = []
     var message: String?
     var request: DownloadRequest?
+    var kind: DownloadKind = .ytdlp
+    var connections: Int?           // aria2c-style downloads: connections in use right now
 
     var isActive: Bool { state == .starting || state == .downloading || state == .merging }
 }
@@ -143,31 +150,57 @@ final class DownloadManager {
         launch(request)
     }
 
+    /// A plain file link, downloaded over several connections at once (aria2c style).
+    func startFast(url: String, connections: Int) {
+        launch(DownloadRequest(url: url, mode: .video, kind: .aria2, connections: connections))
+    }
+
     private func launch(_ request: DownloadRequest) {
-        var item = DownloadItem(url: request.url, title: request.title ?? request.url)
+        let fallbackTitle = URL(string: request.url)?.lastPathComponent ?? ""
+        var item = DownloadItem(url: request.url,
+                                title: request.title ?? (fallbackTitle.isEmpty ? request.url : fallbackTitle))
         item.request = request
+        item.kind = request.kind
         items.insert(item, at: 0)
 
-        var payload: [String: Any] = [
-            "id": item.id,
-            "url": request.url,
-            "mode": request.mode.rawValue,
-            "max_height": request.quality.rawValue,
-            "audio_format": request.audio.rawValue,
-            "noplaylist": request.noPlaylist,
-            "custom_args": UserDefaults.standard.string(forKey: "customArgs") ?? "",
-        ]
-        if let id = request.formatID { payload["format_id"] = id }
-        if let h = request.formatHeight { payload["format_height"] = h }
+        let function: String
+        var payload: [String: Any]
+        if request.kind == .aria2 {
+            function = "start_fast"
+            payload = ["id": item.id, "url": request.url, "connections": request.connections]
+        } else {
+            function = "start_download"
+            payload = [
+                "id": item.id,
+                "url": request.url,
+                "mode": request.mode.rawValue,
+                "max_height": request.quality.rawValue,
+                "audio_format": request.audio.rawValue,
+                "noplaylist": request.noPlaylist,
+                "custom_args": UserDefaults.standard.string(forKey: "customArgs") ?? "",
+            ]
+            if let id = request.formatID { payload["format_id"] = id }
+            if let h = request.formatHeight { payload["format_height"] = h }
+        }
 
         let itemID = item.id
         Task {
             do {
-                _ = try await Py.call("start_download", payload)
+                _ = try await Py.call(function, payload)
                 startPolling()
             } catch {
                 update(itemID) { $0.state = .failed; $0.message = error.localizedDescription }
             }
+        }
+    }
+
+    /// Removes an item from the queue. Active ones are cancelled; half-downloaded files are deleted.
+    func discard(_ id: String) {
+        guard let item = items.first(where: { $0.id == id }) else { return }
+        if item.isActive { cancel(id) }
+        items.removeAll { $0.id == id }
+        if item.kind == .aria2 {
+            Task { _ = try? await Py.call("fast_discard", ["id": id]) }
         }
     }
 
@@ -236,6 +269,7 @@ final class DownloadManager {
                 item.itemIndex = index
                 item.itemCount = event["items"] as? Int
                 item.part = event["part"] as? String
+                item.connections = event["connections"] as? Int
 
                 if let done = event["downloaded"] as? Double { item.downloadedBytes = Int64(done) }
                 if let total = event["total"] as? Double, total > 0 {

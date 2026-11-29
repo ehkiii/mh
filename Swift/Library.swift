@@ -8,12 +8,28 @@ struct DownloadedFile: Identifiable, Hashable {
 
     var id: String { url.path }
     var ext: String { url.pathExtension.lowercased() }
-    var isAudio: Bool { ["m4a", "mp3", "aac", "opus", "ogg", "wav", "flac"].contains(ext) }
 
-    /// "Some Title [abc123].mp4" -> "Some Title"
+    private static let videoTypes: Set<String> = ["mp4", "m4v", "mov", "webm", "mkv"]
+    private static let audioTypes: Set<String> = ["m4a", "mp3", "aac", "opus", "ogg", "wav", "flac"]
+
+    var symbol: String {
+        switch ext {
+        case _ where Self.videoTypes.contains(ext): "film"
+        case _ where Self.audioTypes.contains(ext): "music.note"
+        case "jpg", "jpeg", "png", "gif", "webp", "heic": "photo"
+        case "zip", "rar", "7z", "tar", "gz", "tgz", "xz", "bz2": "doc.zipper"
+        case "pdf": "doc.richtext"
+        case "ipa", "dmg", "pkg", "iso", "apk": "shippingbox"
+        default: "doc"
+        }
+    }
+
+    /// Media from yt-dlp is named "Some Title [abc123].mp4": show just "Some Title".
+    /// Other files (from the aria2c tab) keep their own name.
     var displayName: String {
-        url.deletingPathExtension().lastPathComponent
-            .replacingOccurrences(of: #"\s*\[[^\]]+\]$"#, with: "", options: .regularExpression)
+        let base = url.deletingPathExtension().lastPathComponent
+        guard Self.videoTypes.contains(ext) || Self.audioTypes.contains(ext) else { return base }
+        return base.replacingOccurrences(of: #"\s*\[[^\]]+\]$"#, with: "", options: .regularExpression)
     }
 }
 
@@ -27,10 +43,8 @@ final class Library {
     /// File names still being written (a merge in progress), hidden from the list.
     var inFlight: Set<String> = []
 
-    private static let mediaExtensions: Set<String> = [
-        "mp4", "m4v", "mov", "webm", "mkv",
-        "m4a", "mp3", "aac", "opus", "ogg", "wav", "flac",
-    ]
+    /// Unfinished downloads and bookkeeping files are never listed.
+    private static let hiddenSuffixes = [".part", ".part.json", ".part.json.tmp", ".ytdl", ".temp", ".tmp", ".aria2"]
 
     func refresh() {
         let keys: [URLResourceKey] = [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey]
@@ -39,7 +53,7 @@ final class Library {
 
         files = urls.compactMap { url -> DownloadedFile? in
             let name = url.lastPathComponent
-            guard Self.mediaExtensions.contains(url.pathExtension.lowercased()) else { return nil }
+            guard !Self.hiddenSuffixes.contains(where: { name.lowercased().hasSuffix($0) }) else { return nil }
             guard !inFlight.contains(name) else { return nil }
             // loose pieces of a merged download: "Title [id].f137.mp4"
             if name.range(of: #"\]\.f[0-9A-Za-z_-]+\.[A-Za-z0-9]+$"#, options: .regularExpression) != nil {
