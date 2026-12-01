@@ -441,8 +441,8 @@ final class DownloadManager {
             library.inFlight.insert(output.lastPathComponent)          // hide the half-written file
             defer { library.inFlight.remove(output.lastPathComponent) }
             if FFmpegTool.isAvailable {
-                try await FFmpegTool.run(inputs: inputs, output: output, metadata: tags,
-                                         cover: cover, cancel: flag, progress: report)
+                try await FFmpegTool.run(inputs: inputs, output: output, cover: cover,
+                                         metadata: tags, cancel: flag, progress: report)
             } else {
                 try await Muxer.merge(video: inputs[0], audio: inputs[1], output: output)   // H.264 + AAC only
             }
@@ -458,7 +458,7 @@ final class DownloadManager {
             library.inFlight.insert(temp.lastPathComponent)
             defer { library.inFlight.remove(temp.lastPathComponent) }
             try await FFmpegTool.run(inputs: [inputs[0]], output: temp, audioEncoder: target.name,
-                                     bitrate: job.bitrate, metadata: tags, cover: cover,
+                                     bitrate: job.bitrate, cover: cover, metadata: tags,
                                      cancel: flag, progress: report)
             try? fm.removeItem(at: inputs[0])
             try? fm.removeItem(at: final)
@@ -469,8 +469,8 @@ final class DownloadManager {
             let temp = dir.appendingPathComponent("\(base).processing.\(ext)")
             library.inFlight.insert(temp.lastPathComponent)
             defer { library.inFlight.remove(temp.lastPathComponent) }
-            try await FFmpegTool.run(inputs: [inputs[0]], output: temp, metadata: tags,
-                                     cover: cover, cancel: flag, progress: report)
+            try await FFmpegTool.run(inputs: [inputs[0]], output: temp, cover: cover,
+                                     metadata: tags, cancel: flag, progress: report)
             _ = try fm.replaceItemAt(inputs[0], withItemAt: temp)
         }
     }
