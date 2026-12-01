@@ -29,18 +29,27 @@ Or run only the bootstrap and open `SealPad.xcodeproj` in Xcode to run it on a d
 - **Bundle ID:** `PRODUCT_BUNDLE_IDENTIFIER` and `bundleIdPrefix` in `project.yml`.
 - **Python version:** `PY_MINOR` in the workflow (or when running it manually). The Objective-C bridge reads the version from `Python.h`, so nothing else needs to match.
 
+## FFmpeg (merging, MP3 and other conversions, cover art)
+iOS apps can't launch the `ffmpeg` program, so the app links FFmpeg's libraries and calls them directly (`ObjC/SPFFmpeg.m`).
+- **Build:** CI runs `scripts/build_ffmpeg.sh` before the app build. It compiles a small FFmpeg 7.1.x for iOS arm64 (static libraries, LGPL only, no network, no video decoding or encoding) plus LAME for MP3. The result is cached, so only the first run is slow (roughly 10 minutes). Locally, run `./scripts/build_ffmpeg.sh` on a Mac with Xcode, then `./scripts/bootstrap.sh`.
+- **Switch it off:** run the workflow by hand and untick "Build FFmpeg into the app". The app builds without it. `Config/Base.xcconfig` only links the libraries if `ffmpeg-ios/ffmpeg.xcconfig` exists.
+- **What it does:** merges any video and audio streams (VP9, AV1, H.264 with Opus or AAC) into MP4 or MKV without re-encoding; converts audio to MP3, M4A (AAC), FLAC or WAV; embeds the thumbnail as cover art (MP4, M4A, MP3) and tags (title, artist, date, link).
+- **Size and licence:** it adds a few MB. FFmpeg and LAME are LGPL; that is fine for a personal build. If you ever share the app, you must also offer the source of the two libraries and a way to relink.
+- **Settings > FFmpeg:** cover art and tags on/off, video container (Auto, MP4, MKV), MP3 quality.
+
 ## Layout
 - `Swift/`: SwiftUI app, download manager, and the Python call wrapper
-- `ObjC/`: the CPython embedding bridge and the bridging header
+- `ObjC/`: the CPython embedding bridge, the FFmpeg engine (`SPFFmpeg.m`) and the bridging header
 - `app/bridge.py`: the Python side (info, downloads, events, updater)
-- `scripts/`: bootstrap and build scripts
+- `scripts/`: bootstrap, FFmpeg and IPA build scripts
+- `Config/Base.xcconfig`: optional FFmpeg link settings
 - `project.yml`: the XcodeGen project spec (Info.plist keys, build settings and the "Process Python libraries" step live here)
 
 Downloads land in **Files › On My iPad › SealPad › Downloads**.
 
 ## Known gaps (next steps)
 1. **YouTube JS challenges.** yt-dlp needs a JS runtime plus yt-dlp-ejs, and iOS can't spawn Deno or Node. Plan: a custom provider that calls JavaScriptCore through the bridge. Non-YouTube sites work without it.
-2. **ffmpeg.** Video is merged on the device with AVFoundation, which only handles H.264 (mp4) video with AAC (m4a) audio, so YouTube is usually capped at 1080p. VP9/AV1/WebM, MP3 conversion, embedded thumbnails and metadata need an in-process FFmpeg xcframework.
+2. **FFmpeg.** See the FFmpeg section above. If the libraries aren't in a build, the app still works: merging falls back to AVFoundation (H.264 video with AAC audio only) and conversion, MP3 and cover art are switched off.
 3. **Background downloads.** The screen is kept awake while downloading because iOS suspends the app otherwise.
 4. **Cookies.** Drop a Netscape `cookies.txt` at `Application Support/SealPad/cookies.txt`. A WKWebView login flow can come later.
 5. **Updates.** "Check for updates" pulls yt-dlp and its pinned yt-dlp-ejs from PyPI, verifies the SHA-256, and activates it on the next launch. A broken update falls back to the bundled copy.
