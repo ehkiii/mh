@@ -37,6 +37,7 @@ typedef struct SPCtx {
     int (*progress_cb)(double fraction, void *ctx);   // returns non-zero to cancel
     void *progress_ctx;
     int64_t last_tick;
+    double max_fraction;           // progress never steps backwards
     int cancelled;
 } SPCtx;
 
@@ -59,6 +60,8 @@ static int sp_progress(SPCtx *c, int64_t us, double total_us)
     double f = total_us > 0 ? (double)us / total_us : 0.0;
     if (f < 0) f = 0;
     if (f > 0.999) f = 0.999;
+    if (f < c->max_fraction) f = c->max_fraction;
+    c->max_fraction = f;
     if (c->progress_cb(f, c->progress_ctx)) {
         c->cancelled = 1;
         return AVERROR_EXIT;
@@ -163,7 +166,7 @@ static void sp_tc_free(SPTranscode *tc)
 }
 
 static int sp_tc_open(SPTranscode *tc, AVStream *ist, AVStream *ost, AVFormatContext *oc,
-                      const char *enc_name, int kbps, SPCtx *c)
+                      const char *enc_name, int kbps, int want_rate, int want_channels, SPCtx *c)
 {
     int ret;
     const AVCodec *decoder = avcodec_find_decoder(ist->codecpar->codec_id);
@@ -191,8 +194,9 @@ static int sp_tc_open(SPTranscode *tc, AVStream *ist, AVStream *ost, AVFormatCon
     if (!tc->enc) return AVERROR(ENOMEM);
 
     int in_channels = tc->dec->ch_layout.nb_channels > 0 ? tc->dec->ch_layout.nb_channels : 2;
-    av_channel_layout_default(&tc->enc->ch_layout, in_channels == 1 ? 1 : 2);
-    tc->enc->sample_rate = sp_pick_rate(enc_name, tc->dec->sample_rate);
+    av_channel_layout_default(&tc->enc->ch_layout,
+                              want_channels > 0 ? want_channels : (in_channels == 1 ? 1 : 2));
+    tc->enc->sample_rate = sp_pick_rate(enc_name, want_rate > 0 ? want_rate : tc->dec->sample_rate);
     tc->enc->sample_fmt = sp_pick_fmt(enc_name);
     tc->enc->time_base = (AVRational){1, tc->enc->sample_rate};
     if (kbps > 0 && sp_lossy(enc_name)) tc->enc->bit_rate = (int64_t)kbps * 1000;
@@ -320,16 +324,29 @@ static int sp_tc_decode(SPTranscode *tc, AVFormatContext *oc, AVPacket *pkt /* N
 }
 
 static int sp_transcode(SPInput *in, int audio_stream, SPTranscode *tc, AVFormatContext *oc,
-                        double total_us, SPCtx *c)
+                        double span_us, int64_t start_us, int64_t end_us, int64_t base_us, SPCtx *c)
 {
     AVStream *ist = in->ic->streams[audio_stream];
     int ret;
+
+    if (start_us > 0) {                       // jump close to the start; audio packets are all key packets
+        ret = av_seek_frame(in->ic, -1, start_us + base_us, AVSEEK_FLAG_BACKWARD);
+        if (ret < 0) {
+            sp_fail(c, "Couldn't jump to the start time", ret);
+            return ret;
+        }
+    }
     for (;;) {
         if (av_read_frame(in->ic, in->pkt) < 0) break;
         if (in->pkt->stream_index == audio_stream) {
             int64_t ts = in->pkt->pts != AV_NOPTS_VALUE ? in->pkt->pts : in->pkt->dts;
+            int64_t rel = 0, dur = 0;
             if (ts != AV_NOPTS_VALUE) {
-                ret = sp_progress(c, av_rescale_q(ts, ist->time_base, AV_TIME_BASE_Q), total_us);
+                rel = av_rescale_q(ts, ist->time_base, AV_TIME_BASE_Q) - base_us;
+                if (in->pkt->duration > 0) dur = av_rescale_q(in->pkt->duration, ist->time_base, AV_TIME_BASE_Q);
+                if (end_us > 0 && rel >= end_us) { av_packet_unref(in->pkt); break; }
+                if (start_us > 0 && rel + dur <= start_us) { av_packet_unref(in->pkt); continue; }
+                ret = sp_progress(c, rel - (start_us > 0 ? start_us : 0), span_us);
                 if (ret < 0) { av_packet_unref(in->pkt); return ret; }
             }
             ret = sp_tc_decode(tc, oc, in->pkt);
@@ -360,27 +377,82 @@ static int sp_is_mov_family(const AVFormatContext *oc)
     return !strcmp(n, "mp4") || !strcmp(n, "ipod") || !strcmp(n, "mov");
 }
 
-static int sp_run(const char *const *inputs, int n_inputs, const char *output,
-                  const char *audio_encoder, int kbps, const char *cover_path,
-                  const char *const *meta, SPCtx *c)
+typedef struct SPJob {
+    const char *const *inputs;
+    int n_inputs;
+    const char *output;
+    const char *audio_encoder;       // NULL = copy
+    int bitrate_kbps;
+    int sample_rate;                 // 0 = keep (audio conversion only)
+    int channels;                    // 0 = keep, 1 = mono, 2 = stereo
+    const char *cover_path;
+    const char *const *meta;         // NULL-terminated key, value, key, value...
+    int copy_metadata;               // start from the first input's tags and cover art
+    int drop_video;
+    int drop_audio;
+    double start_sec;                // trim: 0 = from the start
+    double end_sec;                  // trim: <= 0 = until the end
+} SPJob;
+
+/// Copying video can only begin on a keyframe. Open the file a second time just to find the
+/// keyframe at or before `start_us` (relative to the file's own start).
+static int64_t sp_find_origin(const char *file, int stream, int64_t start_us)
+{
+    AVFormatContext *ic = NULL;
+    AVPacket *pkt = av_packet_alloc();
+    int64_t origin = start_us;
+    char path[4096];
+    snprintf(path, sizeof path, "file:%s", file);
+    if (pkt && avformat_open_input(&ic, path, NULL, NULL) >= 0 &&
+        avformat_find_stream_info(ic, NULL) >= 0 && stream < (int)ic->nb_streams) {
+        int64_t base = ic->start_time != AV_NOPTS_VALUE ? ic->start_time : 0;
+        if (av_seek_frame(ic, -1, start_us + base, AVSEEK_FLAG_BACKWARD) >= 0) {
+            while (av_read_frame(ic, pkt) >= 0) {
+                int64_t ts = pkt->pts != AV_NOPTS_VALUE ? pkt->pts : pkt->dts;
+                int is_key = pkt->stream_index == stream && (pkt->flags & AV_PKT_FLAG_KEY);
+                if (is_key && ts != AV_NOPTS_VALUE) {
+                    origin = av_rescale_q(ts, ic->streams[stream]->time_base, AV_TIME_BASE_Q) - base;
+                    av_packet_unref(pkt);
+                    break;
+                }
+                av_packet_unref(pkt);
+            }
+        }
+    }
+    av_packet_free(&pkt);
+    avformat_close_input(&ic);
+    return origin < 0 ? 0 : origin;
+}
+
+static int sp_run(const SPJob *job, SPCtx *c)
 {
     int ret = 0;
     SPInput in[SP_MAX_INPUTS];
+    int64_t base[SP_MAX_INPUTS];                 // each file's own start time
     SPMap maps[2];
     int n_maps = 0;
     AVFormatContext *oc = NULL;
     AVFormatContext *cover_ic = NULL;
-    AVPacket *cover_pkt = NULL;
+    AVPacket *cover_pkt = NULL;                  // new cover art, read from a picture file
+    AVPacket *carried = NULL;                    // cover art carried over from the first input
     AVStream *cover_ost = NULL;
     AVDictionary *mux_opts = NULL;
     SPTranscode tc;
-    double total_us = 0;
+    double total_us = 0, span_us = 0;
     int header_written = 0;
     int output_opened = 0;
     int audio_in = -1, audio_stream = -1;
+    int video_in = -1, video_stream = -1;
+    int n_inputs = job->n_inputs;
+    int64_t start_us = job->start_sec > 0 ? (int64_t)(job->start_sec * 1e6) : 0;
+    int64_t end_us = job->end_sec > 0 ? (int64_t)(job->end_sec * 1e6) : 0;
+    int trimming = start_us > 0 || end_us > 0;
+    int64_t origin_us = 0;
+    int done_flag[2] = {0, 0};
     char path[4096];
 
     memset(in, 0, sizeof in);
+    memset(base, 0, sizeof base);
     memset(&tc, 0, sizeof tc);
     av_log_set_level(AV_LOG_ERROR);
 
@@ -393,16 +465,17 @@ static int sp_run(const char *const *inputs, int n_inputs, const char *output,
         for (int k = 0; k < SP_MAX_STREAMS; k++) in[i].map_of[k] = -1;
         in[i].pkt = av_packet_alloc();
         if (!in[i].pkt) { ret = AVERROR(ENOMEM); goto end; }
-        snprintf(path, sizeof path, "file:%s", inputs[i]);     // "file:" keeps names with ':' from being read as URLs
+        snprintf(path, sizeof path, "file:%s", job->inputs[i]);   // "file:" keeps names with ':' from being read as URLs
         ret = avformat_open_input(&in[i].ic, path, NULL, NULL);
-        if (ret < 0) { sp_fail(c, "Couldn't open a downloaded file", ret); goto end; }
+        if (ret < 0) { sp_fail(c, "Couldn't open a file", ret); goto end; }
         ret = avformat_find_stream_info(in[i].ic, NULL);
-        if (ret < 0) { sp_fail(c, "Couldn't read a downloaded file", ret); goto end; }
+        if (ret < 0) { sp_fail(c, "Couldn't read a file", ret); goto end; }
+        if (in[i].ic->start_time != AV_NOPTS_VALUE) base[i] = in[i].ic->start_time;
         if (in[i].ic->duration > 0 && (double)in[i].ic->duration > total_us)
             total_us = (double)in[i].ic->duration;               // AV_TIME_BASE is microseconds
     }
 
-    ret = avformat_alloc_output_context2(&oc, NULL, NULL, output);
+    ret = avformat_alloc_output_context2(&oc, NULL, NULL, job->output);
     if (ret < 0 || !oc) {
         sp_fail(c, "This output file type isn't supported", ret < 0 ? ret : AVERROR(EINVAL));
         if (ret >= 0) ret = AVERROR(EINVAL);
@@ -412,7 +485,8 @@ static int sp_run(const char *const *inputs, int n_inputs, const char *output,
     // ---- choose streams: first video (not cover art) and first audio, across all inputs
     {
         int have_video = 0, have_audio = 0;
-        int want_video = audio_encoder == NULL;
+        int want_video = job->audio_encoder == NULL && !job->drop_video;
+        int want_audio = !job->drop_audio;
         for (int i = 0; i < n_inputs; i++) {
             AVFormatContext *ic = in[i].ic;
             for (unsigned s = 0; s < ic->nb_streams && s < SP_MAX_STREAMS; s++) {
@@ -423,7 +497,9 @@ static int sp_run(const char *const *inputs, int n_inputs, const char *output,
                     !(st->disposition & AV_DISPOSITION_ATTACHED_PIC)) {
                     take = 1;
                     have_video = 1;
-                } else if (t == AVMEDIA_TYPE_AUDIO && !have_audio) {
+                    video_in = i;
+                    video_stream = (int)s;
+                } else if (t == AVMEDIA_TYPE_AUDIO && want_audio && !have_audio) {
                     take = 1;
                     have_audio = 1;
                 }
@@ -436,10 +512,11 @@ static int sp_run(const char *const *inputs, int n_inputs, const char *output,
                 maps[n_maps].ost = ost;
                 n_maps++;
 
-                if (t == AVMEDIA_TYPE_AUDIO && audio_encoder) {
+                if (t == AVMEDIA_TYPE_AUDIO && job->audio_encoder) {
                     audio_in = i;
                     audio_stream = (int)s;
-                    ret = sp_tc_open(&tc, st, ost, oc, audio_encoder, kbps, c);
+                    ret = sp_tc_open(&tc, st, ost, oc, job->audio_encoder, job->bitrate_kbps,
+                                     job->sample_rate, job->channels, c);
                     if (ret < 0) goto end;
                 } else {
                     ret = avcodec_parameters_copy(ost->codecpar, st->codecpar);
@@ -454,24 +531,25 @@ static int sp_run(const char *const *inputs, int n_inputs, const char *output,
             }
         }
         if (!have_video && !have_audio) {
-            sp_fail(c, "The files contain no audio or video", AVERROR_STREAM_NOT_FOUND);
+            sp_fail(c, "The files contain no audio or video to use", AVERROR_STREAM_NOT_FOUND);
             ret = AVERROR_STREAM_NOT_FOUND;
             goto end;
         }
-        if (audio_encoder && audio_in < 0) {
+        if (job->audio_encoder && audio_in < 0) {
             sp_fail(c, "There is no audio to convert", AVERROR_STREAM_NOT_FOUND);
             ret = AVERROR_STREAM_NOT_FOUND;
             goto end;
         }
     }
 
-    // ---- tags
-    for (int i = 0; meta && meta[i] && meta[i + 1]; i += 2)
-        av_dict_set(&oc->metadata, meta[i], meta[i + 1], 0);
+    // ---- tags: the first file's own (when editing a file), then ours on top
+    if (job->copy_metadata) av_dict_copy(&oc->metadata, in[0].ic->metadata, 0);
+    for (int i = 0; job->meta && job->meta[i] && job->meta[i + 1]; i += 2)
+        av_dict_set(&oc->metadata, job->meta[i], job->meta[i + 1], 0);
 
-    // ---- cover art (read the picture now; it is written right after the header)
-    if (cover_path && sp_cover_supported(oc)) {
-        snprintf(path, sizeof path, "file:%s", cover_path);
+    // ---- cover art: a new picture, or the one the first file already has
+    if (job->cover_path && sp_cover_supported(oc)) {
+        snprintf(path, sizeof path, "file:%s", job->cover_path);
         if (avformat_open_input(&cover_ic, path, NULL, NULL) >= 0 &&
             avformat_find_stream_info(cover_ic, NULL) >= 0) {
             int ci = av_find_best_stream(cover_ic, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
@@ -491,11 +569,50 @@ static int sp_run(const char *const *inputs, int n_inputs, const char *output,
                 }
             }
         }
+    } else if (job->copy_metadata && !job->cover_path && sp_cover_supported(oc)) {
+        AVFormatContext *ic = in[0].ic;
+        for (unsigned s = 0; s < ic->nb_streams; s++) {
+            AVStream *st = ic->streams[s];
+            if ((st->disposition & AV_DISPOSITION_ATTACHED_PIC) && st->attached_pic.size > 0 &&
+                (st->codecpar->codec_id == AV_CODEC_ID_MJPEG || st->codecpar->codec_id == AV_CODEC_ID_PNG)) {
+                cover_ost = avformat_new_stream(oc, NULL);
+                if (cover_ost && avcodec_parameters_copy(cover_ost->codecpar, st->codecpar) >= 0) {
+                    cover_ost->codecpar->codec_tag = 0;
+                    cover_ost->disposition = AV_DISPOSITION_ATTACHED_PIC;
+                    cover_ost->time_base = (AVRational){1, 25};
+                    carried = av_packet_clone(&st->attached_pic);
+                    if (!carried) cover_ost = NULL;
+                } else {
+                    cover_ost = NULL;
+                }
+                break;
+            }
+        }
+    }
+
+    // ---- trimming: find where the cut really starts, and jump every input there
+    if (trimming && !job->audio_encoder) {
+        origin_us = start_us;
+        if (start_us > 0 && video_in >= 0)
+            origin_us = sp_find_origin(job->inputs[video_in], video_stream, start_us);
+        if (origin_us > 0) {
+            for (int i = 0; i < n_inputs; i++) {
+                ret = av_seek_frame(in[i].ic, -1, origin_us + base[i], AVSEEK_FLAG_BACKWARD);
+                if (ret < 0) { sp_fail(c, "Couldn't jump to the start time", ret); goto end; }
+            }
+        }
+    }
+    if (trimming) {                                  // length of the result, for the progress bar
+        double upper = (end_us > 0 && (total_us <= 0 || (double)end_us < total_us)) ? (double)end_us : total_us;
+        double from = job->audio_encoder ? (double)start_us : (double)origin_us;
+        span_us = upper > from ? upper - from : 0;
+    } else {
+        span_us = total_us;
     }
 
     // ---- open the output file and write the header
     if (!(oc->oformat->flags & AVFMT_NOFILE)) {
-        snprintf(path, sizeof path, "file:%s", output);
+        snprintf(path, sizeof path, "file:%s", job->output);
         ret = avio_open(&oc->pb, path, AVIO_FLAG_WRITE);
         if (ret < 0) { sp_fail(c, "Couldn't create the output file", ret); goto end; }
         output_opened = 1;
@@ -507,19 +624,21 @@ static int sp_run(const char *const *inputs, int n_inputs, const char *output,
     header_written = 1;
 
     if (cover_ost) {
-        cover_pkt->stream_index = cover_ost->index;
-        cover_pkt->pts = 0;
-        cover_pkt->dts = 0;
-        cover_pkt->flags |= AV_PKT_FLAG_KEY;
-        ret = av_interleaved_write_frame(oc, cover_pkt);
+        AVPacket *art = cover_pkt ? cover_pkt : carried;
+        art->stream_index = cover_ost->index;
+        art->pts = 0;
+        art->dts = 0;
+        art->flags |= AV_PKT_FLAG_KEY;
+        ret = av_interleaved_write_frame(oc, art);
         if (ret < 0) { sp_fail(c, "Couldn't add the cover art", ret); goto end; }
     }
 
     // ---- move the data
-    if (audio_encoder) {
-        ret = sp_transcode(&in[audio_in], audio_stream, &tc, oc, total_us, c);
+    if (job->audio_encoder) {
+        ret = sp_transcode(&in[audio_in], audio_stream, &tc, oc, span_us, start_us, end_us,
+                           base[audio_in], c);
         if (ret < 0) {
-            if (!c->cancelled) sp_fail(c, "Converting the audio failed", ret);
+            if (!c->cancelled && c->err[0] == '\0') sp_fail(c, "Converting the audio failed", ret);
             goto end;
         }
     } else {
@@ -536,13 +655,31 @@ static int sp_run(const char *const *inputs, int n_inputs, const char *output,
             SPInput *src = &in[best];
             AVPacket *pkt = src->pkt;
             src->has_head = 0;
-            SPMap *m = &maps[src->map_of[pkt->stream_index]];
+            int mi = src->map_of[pkt->stream_index];
+            SPMap *m = &maps[mi];
+            int64_t shown_us = best_us;
+            if (trimming) {
+                int64_t ts = pkt->pts != AV_NOPTS_VALUE ? pkt->pts : pkt->dts;
+                int64_t rel = ts == AV_NOPTS_VALUE ? origin_us
+                            : av_rescale_q(ts, m->ist->time_base, AV_TIME_BASE_Q) - base[best];
+                if (rel < origin_us) { av_packet_unref(pkt); continue; }          // before the cut
+                if (end_us > 0 && rel >= end_us) {                                // after the cut
+                    av_packet_unref(pkt);
+                    done_flag[mi] = 1;
+                    if (done_flag[0] && (n_maps < 2 || done_flag[1])) break;
+                    continue;
+                }
+                int64_t shift = av_rescale_q(origin_us + base[best], AV_TIME_BASE_Q, m->ist->time_base);
+                if (pkt->pts != AV_NOPTS_VALUE) pkt->pts -= shift;                // the cut starts at 0
+                if (pkt->dts != AV_NOPTS_VALUE) pkt->dts -= shift;
+                shown_us = rel - origin_us;
+            }
             av_packet_rescale_ts(pkt, m->ist->time_base, m->ost->time_base);
             pkt->stream_index = m->ost->index;
             pkt->pos = -1;
             ret = av_interleaved_write_frame(oc, pkt);
             if (ret < 0) { sp_fail(c, "Couldn't write the file", ret); goto end; }
-            ret = sp_progress(c, best_us, total_us);
+            ret = sp_progress(c, shown_us, span_us);
             if (ret < 0) goto end;
         }
     }
@@ -560,13 +697,14 @@ end:
         avformat_close_input(&in[i].ic);
     }
     av_packet_free(&cover_pkt);
+    av_packet_free(&carried);
     avformat_close_input(&cover_ic);
     av_dict_free(&mux_opts);
     if (oc) {
         if (output_opened) avio_closep(&oc->pb);
         avformat_free_context(oc);
     }
-    if (ret < 0 && output_opened) remove(output);                  // never leave a broken file behind
+    if (ret < 0 && output_opened) remove(job->output);          // never leave a broken file behind
     if (ret < 0 && c->err[0] == '\0') sp_fail(c, "FFmpeg failed", ret);
     return c->cancelled ? 1 : (ret < 0 ? ret : 0);
 }
@@ -582,6 +720,15 @@ static int sp_trampoline(double fraction, void *ctx)
 // ============================================================================
 // Objective-C face
 // ============================================================================
+
+#if SP_HAS_FFMPEG
+static NSString *sp_nsstring(const char *c)
+{
+    if (!c) return @"";
+    NSString *s = [NSString stringWithUTF8String:c];
+    return s ? s : @"";
+}
+#endif
 
 @implementation SPFFmpeg
 
@@ -617,7 +764,27 @@ static int sp_trampoline(double fraction, void *ctx)
              progress:(BOOL (^)(double))progress
                 error:(NSError **)error
 {
+    NSMutableDictionary *job = [NSMutableDictionary dictionary];
+    job[@"inputs"] = inputs;
+    job[@"output"] = output;
+    if (audioEncoder) job[@"audioEncoder"] = audioEncoder;
+    job[@"bitrate"] = @(bitrate);
+    if (cover) job[@"cover"] = cover;
+    if (metadata) job[@"metadata"] = metadata;
+    return [self runJob:job progress:progress error:error];
+}
+
++ (BOOL)runJob:(NSDictionary<NSString *, id> *)job
+      progress:(BOOL (^)(double))progress
+         error:(NSError **)error
+{
 #if SP_HAS_FFMPEG
+    NSArray<NSString *> *inputs = job[@"inputs"];
+    NSString *output = job[@"output"];
+    NSString *audioEncoder = job[@"audioEncoder"];
+    NSString *cover = job[@"cover"];
+    NSDictionary<NSString *, NSString *> *metadata = job[@"metadata"];
+
     const char *ins[SP_MAX_INPUTS];
     NSUInteger n = MIN(inputs.count, (NSUInteger)SP_MAX_INPUTS);
     for (NSUInteger i = 0; i < n; i++) ins[i] = inputs[i].fileSystemRepresentation;
@@ -629,6 +796,23 @@ static int sp_trampoline(double fraction, void *ctx)
         tags[t++] = metadata[key].UTF8String;
     }
 
+    SPJob j;
+    memset(&j, 0, sizeof j);
+    j.inputs = ins;
+    j.n_inputs = (int)n;
+    j.output = output.fileSystemRepresentation;
+    j.audio_encoder = audioEncoder.UTF8String;
+    j.bitrate_kbps = [job[@"bitrate"] intValue];
+    j.sample_rate = [job[@"sampleRate"] intValue];
+    j.channels = [job[@"channels"] intValue];
+    j.cover_path = cover.fileSystemRepresentation;
+    j.meta = tags;
+    j.copy_metadata = [job[@"copyMetadata"] boolValue];
+    j.drop_video = [job[@"dropVideo"] boolValue];
+    j.drop_audio = [job[@"dropAudio"] boolValue];
+    j.start_sec = [job[@"start"] doubleValue];
+    j.end_sec = [job[@"end"] doubleValue];
+
     SPCtx ctx;
     memset(&ctx, 0, sizeof ctx);
     if (progress) {
@@ -636,9 +820,7 @@ static int sp_trampoline(double fraction, void *ctx)
         ctx.progress_ctx = (__bridge void *)progress;
     }
 
-    int ret = sp_run(ins, (int)n, output.fileSystemRepresentation,
-                     audioEncoder.UTF8String, (int)bitrate,
-                     cover.fileSystemRepresentation, tags, &ctx);
+    int ret = sp_run(&j, &ctx);
     free(tags);
     if (ret == 0) return YES;
     if (error) {
@@ -655,6 +837,75 @@ static int sp_trampoline(double fraction, void *ctx)
                                  userInfo:@{NSLocalizedDescriptionKey: @"FFmpeg isn't part of this build"}];
     }
     return NO;
+#endif
+}
+
++ (NSDictionary<NSString *, id> *)probeFile:(NSString *)path error:(NSError **)error
+{
+#if SP_HAS_FFMPEG
+    AVFormatContext *ic = NULL;
+    char url[4096];
+    snprintf(url, sizeof url, "file:%s", path.fileSystemRepresentation);
+    int ret = avformat_open_input(&ic, url, NULL, NULL);
+    if (ret >= 0) ret = avformat_find_stream_info(ic, NULL);
+    if (ret < 0) {
+        char detail[128] = "";
+        av_strerror(ret, detail, sizeof detail);
+        if (ic) avformat_close_input(&ic);
+        if (error) {
+            *error = [NSError errorWithDomain:@"SPFFmpeg" code:ret
+                                     userInfo:@{NSLocalizedDescriptionKey:
+                                                    [NSString stringWithFormat:@"Couldn't read this file: %s", detail]}];
+        }
+        return nil;
+    }
+
+    NSMutableDictionary *info = [NSMutableDictionary dictionary];
+    info[@"format"] = sp_nsstring(ic->iformat ? ic->iformat->name : NULL);
+    info[@"duration"] = @(ic->duration > 0 ? (double)ic->duration / AV_TIME_BASE : 0.0);
+    info[@"bitrate"] = @((long long)ic->bit_rate);
+
+    NSMutableDictionary *tags = [NSMutableDictionary dictionary];
+    const AVDictionaryEntry *entry = NULL;
+    while ((entry = av_dict_get(ic->metadata, "", entry, AV_DICT_IGNORE_SUFFIX))) {
+        NSString *key = sp_nsstring(entry->key);
+        if (key.length) tags[key] = sp_nsstring(entry->value);
+    }
+    info[@"tags"] = tags;
+
+    NSMutableArray *streams = [NSMutableArray array];
+    for (unsigned i = 0; i < ic->nb_streams; i++) {
+        AVStream *st = ic->streams[i];
+        AVCodecParameters *par = st->codecpar;
+        NSMutableDictionary *d = [NSMutableDictionary dictionary];
+        NSString *type = @"other";
+        if (par->codec_type == AVMEDIA_TYPE_VIDEO) type = @"video";
+        else if (par->codec_type == AVMEDIA_TYPE_AUDIO) type = @"audio";
+        else if (par->codec_type == AVMEDIA_TYPE_SUBTITLE) type = @"subtitle";
+        d[@"type"] = type;
+        d[@"codec"] = sp_nsstring(avcodec_get_name(par->codec_id));
+        d[@"bitrate"] = @((long long)par->bit_rate);
+        d[@"attachedPic"] = @((st->disposition & AV_DISPOSITION_ATTACHED_PIC) ? YES : NO);
+        if (par->codec_type == AVMEDIA_TYPE_VIDEO) {
+            d[@"width"] = @(par->width);
+            d[@"height"] = @(par->height);
+            double fps = st->avg_frame_rate.den > 0 ? (double)st->avg_frame_rate.num / st->avg_frame_rate.den : 0.0;
+            d[@"fps"] = @(fps);
+        } else if (par->codec_type == AVMEDIA_TYPE_AUDIO) {
+            d[@"sampleRate"] = @(par->sample_rate);
+            d[@"channels"] = @(par->ch_layout.nb_channels);
+        }
+        [streams addObject:d];
+    }
+    info[@"streams"] = streams;
+    avformat_close_input(&ic);
+    return info;
+#else
+    if (error) {
+        *error = [NSError errorWithDomain:@"SPFFmpeg" code:-1
+                                 userInfo:@{NSLocalizedDescriptionKey: @"FFmpeg isn't part of this build"}];
+    }
+    return nil;
 #endif
 }
 

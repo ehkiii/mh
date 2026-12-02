@@ -33,6 +33,20 @@ NS_ASSUME_NONNULL_BEGIN
              progress:(nullable BOOL (^)(double fraction))progress
                 error:(NSError * _Nullable * _Nullable)error;
 
+/// The general form of the above, for jobs with more options. Keys of `job`:
+///   inputs [String] (required), output String (required),
+///   audioEncoder String, bitrate Int, sampleRate Int, channels Int,
+///   cover String, metadata [String: String], copyMetadata Bool (keep the first file's tags and cover),
+///   dropVideo Bool, dropAudio Bool,
+///   start Double, end Double (seconds; trims by copying, so a video cut begins on the keyframe at or before `start`).
++ (BOOL)runJob:(NSDictionary<NSString *, id> *)job
+      progress:(nullable BOOL (^)(double fraction))progress
+         error:(NSError * _Nullable * _Nullable)error;
+
+/// What is in a file: format, duration, bitrate, tags and one entry per stream.
++ (nullable NSDictionary<NSString *, id> *)probeFile:(NSString *)path
+                                               error:(NSError * _Nullable * _Nullable)error;
+
 @end
 
 /// Error code used when `progress` returned NO.

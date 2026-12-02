@@ -57,7 +57,7 @@ struct GlassProgressBar: View {
 // MARK: - Root
 
 struct RootView: View {
-    enum AppTab: Hashable { case ytdlp, aria2, downloaded, settings }
+    enum AppTab: Hashable { case ytdlp, aria2, ffmpeg, downloaded, settings }
 
     @Environment(DownloadManager.self) private var manager
     @State private var tab: AppTab = .ytdlp
@@ -69,6 +69,9 @@ struct RootView: View {
             }
             Tab("aria2c", systemImage: "bolt.circle", value: AppTab.aria2) {
                 NavigationStack { FastDownloadView() }
+            }
+            Tab("FFmpeg", systemImage: "wand.and.rays", value: AppTab.ffmpeg) {
+                NavigationStack { FFmpegToolView() }
             }
             Tab("Downloaded", systemImage: "checkmark.circle", value: AppTab.downloaded) {
                 NavigationStack { DownloadedView() }

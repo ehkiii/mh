@@ -37,8 +37,17 @@ iOS apps can't launch the `ffmpeg` program, so the app links FFmpeg's libraries 
 - **Size and licence:** it adds a few MB. FFmpeg and LAME are LGPL; that is fine for a personal build. If you ever share the app, you must also offer the source of the two libraries and a way to relink.
 - **Settings > FFmpeg:** cover art and tags on/off, video container (Auto, MP4, MKV), MP3 quality.
 
+## The FFmpeg tab (any file, not just downloads)
+Pick any video or audio file from Files and choose a job. Results are written to Files › SealPad › Downloads and show up in the Downloaded tab.
+- **Audio:** convert to MP3, M4A (AAC), FLAC or WAV (bitrate, channels, sample rate), or keep the original audio. Works on video files too: only the sound is kept.
+- **Container:** move the streams into MP4 or MKV (or M4A, MP3, FLAC for audio files) without re-encoding.
+- **Trim:** cut by start and/or end time without re-encoding. A video cut starts on the keyframe at or before the start time.
+- **Merge:** video from one file plus audio from another, into MP4 or MKV.
+- **Tags:** edit title, artist, album and year, and set a cover picture (MP4, M4A and MP3 files). Existing tags and cover art are kept.
+- **Not included:** this is a toolbox, not the `ffmpeg` command line. Running arbitrary `ffmpeg ...` commands needs FFmpeg's own command-line program running inside the app, which isn't possible to do safely here, and the build has no video encoders (video is only ever copied, never re-encoded).
+
 ## Layout
-- `Swift/`: SwiftUI app, download manager, and the Python call wrapper
+- `Swift/`: SwiftUI app, download manager, the FFmpeg tab and the Python call wrapper
 - `ObjC/`: the CPython embedding bridge, the FFmpeg engine (`SPFFmpeg.m`) and the bridging header
 - `app/bridge.py`: the Python side (info, downloads, events, updater)
 - `scripts/`: bootstrap, FFmpeg and IPA build scripts
