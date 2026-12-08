@@ -19,10 +19,8 @@ enum AudioFormat: String, CaseIterable, Identifiable {
     var title: String { self == .m4a ? "M4A (AAC)" : "Best quality (Opus/WebM)" }
 }
 
-/// Which engine runs a download.
 enum DownloadKind { case ytdlp, aria2 }
 
-/// Everything needed to start (or retry) a download.
 struct DownloadRequest {
     var url: String
     var mode: DownloadMode
@@ -44,17 +42,17 @@ struct DownloadItem: Identifiable {
     var state: State = .starting
     var progress: Double = 0
     var downloadedBytes: Int64 = 0
-    var totalBytes: Int64?          // nil = size unknown (shows an indeterminate bar)
+    var totalBytes: Int64?          
     var speed: Double?
     var eta: Int?
-    var part: String?               // "video" / "audio" while downloading a merged pair
-    var itemIndex: Int?             // playlist position
+    var part: String?               
+    var itemIndex: Int?             
     var itemCount: Int?
     var files: [String] = []
     var message: String?
     var request: DownloadRequest?
     var kind: DownloadKind = .ytdlp
-    var connections: Int?           // aria2c-style downloads: connections in use right now
+    var connections: Int?           
 
     var isActive: Bool { state == .starting || state == .downloading || state == .merging }
 }
@@ -80,10 +78,8 @@ struct FormatInfo: Identifiable, Decodable, Hashable {
 
     var hasVideo: Bool { vcodec != nil && vcodec != "none" }
     var hasAudio: Bool { acodec != nil && acodec != "none" }
-    /// Plain https download (not an HLS/DASH manifest)
     var isHTTP: Bool { proto == nil || proto == "https" || proto == "http" }
     var isAAC: Bool { hasAudio && !hasVideo && ext == "m4a" && isHTTP }
-    /// H.264 video-only mp4: can be merged with AAC audio on the device (no ffmpeg).
     var isMuxableVideo: Bool {
         hasVideo && !hasAudio && ext == "mp4" && isHTTP && (vcodec?.hasPrefix("avc1") ?? false)
     }
@@ -115,7 +111,7 @@ final class DownloadManager {
     var isUpdating = false
     private var polling = false
 
-    // MARK: boot / info
+    
 
     func boot() async {
         library.refresh()
@@ -134,7 +130,7 @@ final class DownloadManager {
         return try JSONDecoder().decode(MediaInfo.self, from: data)
     }
 
-    // MARK: downloads
+    
 
     func start(url: String, mode: DownloadMode, formatID: String? = nil, formatHeight: Int? = nil,
                title: String? = nil, quality: VideoQuality = .best, audio: AudioFormat = .m4a,
@@ -143,14 +139,12 @@ final class DownloadManager {
                                title: title, quality: quality, audio: audio, noPlaylist: noPlaylist))
     }
 
-    /// Runs the same request again after a failure or cancel.
     func retry(_ id: String) {
         guard let request = items.first(where: { $0.id == id })?.request else { return }
         items.removeAll { $0.id == id }
         launch(request)
     }
 
-    /// A plain file link, downloaded over several connections at once (aria2c style).
     func startFast(url: String, connections: Int) {
         launch(DownloadRequest(url: url, mode: .video, kind: .aria2, connections: connections))
     }
@@ -194,7 +188,7 @@ final class DownloadManager {
         }
     }
 
-    /// Removes an item from the queue. Active ones are cancelled; half-downloaded files are deleted.
+    
     func discard(_ id: String) {
         guard let item = items.first(where: { $0.id == id }) else { return }
         if item.isActive { cancel(id) }
@@ -208,7 +202,7 @@ final class DownloadManager {
         Task { _ = try? await Py.call("cancel", ["id": id]) }
     }
 
-    /// A download is complete: it leaves the queue and appears in the Downloaded tab.
+    
     private func finish(id: String, count: Int) {
         items.removeAll { $0.id == id }
         library.refresh()
@@ -223,7 +217,7 @@ final class DownloadManager {
     private func startPolling() {
         guard !polling else { return }
         polling = true
-        UIApplication.shared.isIdleTimerDisabled = true   // iOS suspends us if the screen locks
+        UIApplication.shared.isIdleTimerDisabled = true   
         Task {
             while items.contains(where: { $0.isActive }) {
                 if let data = try? await Py.call("drain_events"),
@@ -241,7 +235,7 @@ final class DownloadManager {
     private func apply(_ event: [String: Any]) {
         guard let id = event["id"] as? String, let type = event["type"] as? String else { return }
 
-        // Video and audio came down as two files: merge them on the device.
+        
         if type == "done", event["merge"] as? Bool == true,
            let files = event["files"] as? [String], files.count >= 2 {
             update(id) { $0.state = .merging; $0.progress = 1; $0.files = files }
@@ -259,7 +253,7 @@ final class DownloadManager {
                 item.state = .downloading
                 if let t = event["title"] as? String { item.title = t }
 
-                // next item of a playlist: start the bar over
+                
                 let index = event["item"] as? Int
                 if index != item.itemIndex {
                     item.progress = 0
@@ -274,7 +268,6 @@ final class DownloadManager {
                 if let done = event["downloaded"] as? Double { item.downloadedBytes = Int64(done) }
                 if let total = event["total"] as? Double, total > 0 {
                     item.totalBytes = Int64(total)
-                    // never move backwards
                     item.progress = max(item.progress, min(Double(item.downloadedBytes) / total, 1))
                 } else {
                     item.totalBytes = nil
@@ -300,11 +293,10 @@ final class DownloadManager {
             update(id) { $0.state = .failed; $0.message = "Couldn't tell which downloaded file is video and which is audio." }
             return
         }
-        // "Title [id].f137.mp4" -> "Title [id].mp4"
         let base = video.deletingPathExtension().lastPathComponent
             .replacingOccurrences(of: #"\.f[0-9A-Za-z_-]+$"#, with: "", options: .regularExpression)
         let output = video.deletingLastPathComponent().appendingPathComponent(base + ".mp4")
-        library.inFlight.insert(output.lastPathComponent)   // hide the half-written file
+        library.inFlight.insert(output.lastPathComponent)   
         do {
             try await Muxer.merge(video: video, audio: audio, output: output)
             try? FileManager.default.removeItem(at: video)
@@ -313,7 +305,7 @@ final class DownloadManager {
             finish(id: id, count: 1)
         } catch {
             library.inFlight.remove(output.lastPathComponent)
-            try? FileManager.default.removeItem(at: output)   // drop the partial result
+            try? FileManager.default.removeItem(at: output)   
             update(id) {
                 $0.state = .failed
                 $0.message = "Merge failed: \(error.localizedDescription). The separate video and audio files are still in Downloads."
@@ -321,7 +313,7 @@ final class DownloadManager {
         }
     }
 
-    // MARK: yt-dlp updater
+    
 
     func checkForUpdates() {
         guard !isUpdating else { return }

@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Download any file from a link over several connections at once (aria2c style).
+
 struct FastDownloadView: View {
     @Environment(DownloadManager.self) private var manager
     @AppStorage("fastConnections") private var connections = 8

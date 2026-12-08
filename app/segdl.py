@@ -15,9 +15,9 @@ import threading
 import time
 import urllib.parse
 
-MAX_CONNECTIONS = 16          # aria2c's own per-server limit
-MIN_CHUNK = 1 << 20           # 1 MiB
-MAX_CHUNK = 32 << 20          # 32 MiB
+MAX_CONNECTIONS = 16                                         
+MIN_CHUNK = 1 << 20                  
+MAX_CHUNK = 32 << 20                  
 READ_SIZE = 256 << 10
 RETRIES = 5
 MAX_REDIRECTS = 8
@@ -44,10 +44,10 @@ def _ssl_context():
     global _CTX
     if _CTX is None:
         ctx = ssl.create_default_context()
-        try:  # iOS has no system CA bundle in the usual place
+        try:                                                  
             import certifi
             ctx.load_verify_locations(certifi.where())
-        except Exception:  # noqa: BLE001
+        except Exception:                
             pass
         _CTX = ctx
     return _CTX
@@ -67,7 +67,6 @@ def _target(parts):
     return (parts.path or "/") + (("?" + parts.query) if parts.query else "")
 
 
-# ---------------------------------------------------------------- names
 
 def _name_from(content_disposition, url):
     if content_disposition:
@@ -104,7 +103,6 @@ def _unique(out_dir, name):
     return candidate
 
 
-# ---------------------------------------------------------------- probing
 
 def probe(url, headers, timeout=30):
     """Follow redirects and learn size, range support and file name.
@@ -127,13 +125,13 @@ def probe(url, headers, timeout=30):
                     raise DownloadFailed(f"The server redirected (HTTP {status}) without saying where")
                 current = urllib.parse.urljoin(current, loc)
                 continue
-            if status == 416:                       # empty file
+            if status == 416:                                   
                 size, ranges = 0, False
             elif status == 206:
                 m = re.match(r"\s*bytes\s+\d+-\d+/(\d+|\*)", resp.getheader("Content-Range") or "")
                 size = int(m.group(1)) if m and m.group(1).isdigit() else None
                 ranges = size is not None
-            elif status == 200:                     # Range ignored
+            elif status == 200:                                    
                 cl = resp.getheader("Content-Length")
                 size = int(cl) if cl and cl.isdigit() else None
                 ranges = False
@@ -153,7 +151,6 @@ def probe(url, headers, timeout=30):
     raise DownloadFailed("Too many redirects")
 
 
-# ---------------------------------------------------------------- resume bookkeeping
 
 def _find_resume(out_dir, name, url, info):
     part = os.path.join(out_dir, name + ".part")
@@ -184,7 +181,6 @@ def discard(*paths):
                 pass
 
 
-# ---------------------------------------------------------------- the download itself
 
 class _State:
     def __init__(self, url, headers, fd, is_cancelled):
@@ -210,7 +206,7 @@ def _close(holder):
     if conn is not None:
         try:
             conn.close()
-        except Exception:  # noqa: BLE001
+        except Exception:                
             pass
 
 
@@ -269,7 +265,7 @@ def _fetch_range(state, holder, start, end):
 
 
 def _chunk_size(size, connections):
-    # many chunks, not one per connection: fast connections pick up the slack of slow ones
+                                                                                       
     return min(MAX_CHUNK, max(MIN_CHUNK, size // (connections * 4)))
 
 
@@ -324,7 +320,7 @@ def download(url, out_dir, connections=8, emit=None, is_cancelled=None, new_prog
         emit(type="progress", status=status, title=name, downloaded=done, total=total,
              speed=speed, eta=eta, part=None, item=None, items=None, connections=workers)
 
-    if size == 0:                                   # empty file
+    if size == 0:                                               
         open(final, "wb").close()
         report(0, 1, "finished")
         return final
@@ -346,7 +342,7 @@ def download(url, out_dir, connections=8, emit=None, is_cancelled=None, new_prog
     except Cancelled:
         discard(part, meta_path)
         raise
-    # (other failures keep the partial file so "Try again" can resume)
+                                                                         
 
     os.replace(part, final)
     discard(meta_path)
@@ -364,7 +360,7 @@ def _download_chunked(info, size, hdrs, part, meta_path, original_url, connectio
     try:
         if not resume:
             os.ftruncate(fd, 0)
-            os.ftruncate(fd, size)                  # sparse; every piece lands at its own offset
+            os.ftruncate(fd, size)                                                               
         state = _State(info["url"], hdrs, fd, is_cancelled)
         state.downloaded = sum(e - s + 1 for i, s, e in chunks if i in done)
 
@@ -386,7 +382,7 @@ def _download_chunked(info, size, hdrs, part, meta_path, original_url, connectio
                     _fetch_range(state, holder, s, e)
                     with lock:
                         done.add(i)
-            except BaseException as exc:  # noqa: BLE001
+            except BaseException as exc:                
                 with lock:
                     errors.append(exc)
                 state.stop.set()

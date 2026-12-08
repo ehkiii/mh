@@ -1,10 +1,8 @@
 import SwiftUI
 
-// Requires iOS / iPadOS 26 and Xcode 26 (Liquid Glass APIs).
 
-// MARK: - Glass helpers
 
-/// Plain system background: light in light mode, dark in dark mode.
+
 struct AppBackground: View {
     var body: some View {
         Color(.systemGroupedBackground).ignoresSafeArea()
@@ -12,14 +10,12 @@ struct AppBackground: View {
 }
 
 extension View {
-    /// A padded plain card (no Liquid Glass).
     func plainCard(cornerRadius: CGFloat = 20) -> some View {
         self.padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(Color(.secondarySystemGroupedBackground), in: .rect(cornerRadius: cornerRadius))
     }
 
-    /// A padded Liquid Glass card.
     func glassCard(cornerRadius: CGFloat = 24, tint: Color? = nil, interactive: Bool = false) -> some View {
         var glass: Glass = .regular
         if let tint { glass = glass.tint(tint) }
@@ -31,9 +27,8 @@ extension View {
     }
 }
 
-/// Thin glass-style progress bar that glides between updates.
 struct GlassProgressBar: View {
-    let value: Double   // 0...1
+    let value: Double   
 
     var body: some View {
         Capsule()
@@ -54,7 +49,7 @@ struct GlassProgressBar: View {
     }
 }
 
-// MARK: - Root
+
 
 struct RootView: View {
     enum AppTab: Hashable { case ytdlp, aria2, downloaded, settings }
@@ -78,7 +73,7 @@ struct RootView: View {
                 NavigationStack { SettingsView() }
             }
         }
-        .tabViewStyle(.sidebarAdaptable)        // floating glass sidebar on iPad, tab bar on iPhone
+        .tabViewStyle(.sidebarAdaptable)        
         .tabBarMinimizeBehavior(.onScrollDown)
         .onChange(of: tab) { _, new in
             if new == .downloaded { manager.library.unseen = 0 }
@@ -89,7 +84,7 @@ struct RootView: View {
     }
 }
 
-// MARK: - Downloads
+
 
 struct DownloadsView: View {
     @Environment(DownloadManager.self) private var manager
@@ -211,7 +206,7 @@ struct DownloadRow: View {
                 if item.totalBytes != nil {
                     GlassProgressBar(value: item.progress)
                 } else {
-                    ProgressView().progressViewStyle(.linear)   // size unknown
+                    ProgressView().progressViewStyle(.linear)   
                 }
                 Text(detail)
                     .font(.caption)
@@ -297,16 +292,15 @@ struct DownloadRow: View {
     }
 }
 
-// MARK: - Preview + choose what to download
 
-/// One opening of the preview sheet. A fresh id each time means a fresh sheet with the right link.
+
 struct PreviewRequest: Identifiable {
     let id = UUID()
     let url: String
 }
 
 struct Choice: Identifiable {
-    let id: String          // yt-dlp format id
+    let id: String          
     let title: String
     let subtitle: String
     let size: Int?
@@ -378,7 +372,7 @@ struct PreviewSheet: View {
         catch { self.error = error.localizedDescription }
     }
 
-    // MARK: content
+    
 
     @ViewBuilder private func content(_ info: MediaInfo) -> some View {
         GlassEffectContainer(spacing: 14) {
@@ -523,7 +517,7 @@ struct PreviewSheet: View {
         .glassCard(cornerRadius: 20)
     }
 
-    // MARK: building the list
+    
 
     private func choices(_ info: MediaInfo) -> (ok: [Choice], blocked: [Choice]) {
         let aac = info.formats.filter { $0.isAAC }.max { $0.audioRate < $1.audioRate }
@@ -573,7 +567,7 @@ struct PreviewSheet: View {
     }
 }
 
-// MARK: - Settings
+
 
 struct SettingsView: View {
     @Environment(DownloadManager.self) private var manager

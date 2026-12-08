@@ -43,16 +43,13 @@ def _guard(fn):
             return json.dumps(fn(json.loads(arg or "{}")))
         except _UserError as e:
             return json.dumps({"error": str(e)})
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:                
             traceback.print_exc()
             return json.dumps({"error": f"{type(e).__name__}: {e}"})
     wrapper.__name__ = fn.__name__
     return wrapper
 
 
-# --------------------------------------------------------------------------
-# setup / updated-yt-dlp activation
-# --------------------------------------------------------------------------
 def _ytdlp_root():
     return os.path.join(_cfg["support"], "ytdlp")
 
@@ -68,8 +65,8 @@ def _activate_updated():
         return
     sys.path.insert(0, path)
     try:
-        import yt_dlp.version  # noqa: F401
-    except Exception:  # noqa: BLE001
+        import yt_dlp.version              
+    except Exception:                
         traceback.print_exc()
         sys.path.remove(path)
         for name in [m for m in sys.modules if m.split(".")[0] in ("yt_dlp", "yt_dlp_ejs")]:
@@ -83,8 +80,8 @@ def _version():
 
 @_guard
 def configure(a):
-    _cfg.update(a)  # {"support": ..., "downloads": ...}
-    try:  # iOS has no system CA bundle in the usual place
+    _cfg.update(a)                                      
+    try:                                                  
         import certifi
         os.environ.setdefault("SSL_CERT_FILE", certifi.where())
     except ImportError:
@@ -103,9 +100,6 @@ def _cookiefile():
     return p if os.path.isfile(p) else None
 
 
-# --------------------------------------------------------------------------
-# info (for the format picker)
-# --------------------------------------------------------------------------
 @_guard
 def extract_info(a):
     import yt_dlp
@@ -122,7 +116,6 @@ def extract_info(a):
         "noplaylist": a.get("noplaylist", True),
         "extract_flat": "in_playlist",
         "logger": Log(),
-        # return what was found (even nothing) so the app can explain why
         "ignore_no_formats_error": True,
     }
     if _cookiefile():
@@ -131,7 +124,7 @@ def extract_info(a):
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.sanitize_info(ydl.extract_info(url, download=False))
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:                
         raise _UserError(_friendly_error(e, url)) from e
 
     formats = []
@@ -165,9 +158,6 @@ def extract_info(a):
     }
 
 
-# --------------------------------------------------------------------------
-# downloads
-# --------------------------------------------------------------------------
 def _custom_overrides(arg_string):
     """Turn a yt-dlp CLI string into ydl opts, keeping only what the user set."""
     from yt_dlp import parse_options
@@ -216,15 +206,15 @@ class _Progress:
     """
 
     def __init__(self, parts):
-        self.expect = dict(parts or {})   # format_id -> expected bytes (or None)
-        self.sizes = {}                   # part key -> best known size
-        self.done = {}                    # part key -> bytes downloaded so far
-        self.speed = None                 # smoothed bytes/s
+        self.expect = dict(parts or {})                                          
+        self.sizes = {}                                                
+        self.done = {}                                                         
+        self.speed = None                                   
         self._t = None
         self._b = 0
 
     def feed(self, key, fid, downloaded, exact_total, est_total):
-        key = fid or key          # a part is identified by its format id when we have one
+        key = fid or key                                                                  
         size = exact_total or self.expect.get(fid) or est_total
         if size:
             self.sizes[key] = size
@@ -239,7 +229,7 @@ class _Progress:
             self.speed = inst if self.speed is None else 0.3 * inst + 0.7 * self.speed
             self._t, self._b = now, got
 
-        # Overall total: real size of parts already seen, announced size of the rest.
+                                                                                
         known = dict(self.expect)
         known.update(self.sizes)
         total = max(sum(known.values()), got) if known and all(known.values()) else None
@@ -288,7 +278,6 @@ def _make_selector(a, stats):
                 "protocol": f'{v.get("protocol", "https")}+{au.get("protocol", "https")}',
             }
 
-        # A format the user picked by hand
         if pinned:
             f = next((x for x in fmts if x["format_id"] == pinned), None)
             if f is not None:
@@ -298,8 +287,7 @@ def _make_selector(a, stats):
                     stats["parts"] = {f["format_id"]: _size(f)}
                     yield f
                 return
-            # The id picked in the preview isn't offered this time (the list can differ between
-            # two requests): fall back to the best match of the same kind and height.
+                                                                                                  
             stats["fallback"] = True
 
         if mode == "audio":
@@ -310,7 +298,6 @@ def _make_selector(a, stats):
                 yield best
             return
 
-        # Video: best of {combined files, muxable video-only (needs AAC audio)}
         pool_all = list(combined)
         if best_aac:
             pool_all += [f for f in video_only if _muxable_video(f)]
@@ -319,7 +306,7 @@ def _make_selector(a, stats):
         within = [f for f in pool_all if not target_h or (f.get("height") or 0) <= target_h]
         if within:
             best = max(within, key=lambda f: (f.get("height") or 0, _has(f.get("acodec")), f.get("tbr") or 0))
-        else:  # everything is above the requested height: take the smallest
+        else:                                                               
             best = min(pool_all, key=lambda f: f.get("height") or 0)
         if _has(best.get("acodec")):
             stats["parts"] = {best["format_id"]: _size(best)}
@@ -363,7 +350,7 @@ def _download_worker(job, opts, stats):
     def emit(**kw):
         _events.put({"id": jid, **kw})
 
-    tracker = {"scope": None, "p": None}   # one _Progress per playlist item
+    tracker = {"scope": None, "p": None}                                    
     last_emit = [0.0]
 
     def hook(d):
@@ -382,7 +369,6 @@ def _download_worker(job, opts, stats):
             fid or d.get("filename") or "?", fid,
             d.get("downloaded_bytes"), d.get("total_bytes"), d.get("total_bytes_estimate"))
 
-        # yt-dlp reports on every chunk; the UI only needs ~5 updates a second
         now = time.monotonic()
         if d["status"] != "finished" and now - last_emit[0] < 0.2:
             return
@@ -406,10 +392,7 @@ def _download_worker(job, opts, stats):
             warns.append(m)
             emit(type="log", text=m)
 
-    # "only_download" is the yt-dlp CLI default. Without it, asking for two formats to be merged
-    # aborts with "ffmpeg is not installed"; with it yt-dlp just downloads both files separately
-    # and the app merges them on the device. Errors then come back as a return code + logger.error,
-    # so they are turned back into exceptions below.
+                                                                                             
     opts = dict(opts, progress_hooks=[hook], logger=Log(), noprogress=True,
                 ignoreerrors="only_download")
     for attempt in (1, 2):
@@ -429,12 +412,12 @@ def _download_worker(job, opts, stats):
                                    + " | ".join(errors[-2:]))
             emit(type="done", files=files, merge=bool(stats.get("merge")))
             return
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:                
             if jid in _cancelled:
                 emit(type="cancelled")
                 return
             traceback.print_exc()
-            # A flaky connection or a one-off 403: try once more from scratch (partial files resume).
+                                                                                          
             if attempt == 1 and not files and _TRANSIENT.search(str(e)):
                 emit(type="log", text="Connection problem, trying once more…")
                 time.sleep(1.5)
@@ -456,7 +439,6 @@ def start_download(a):
     a["url"] = a["url"].strip()
     stats = {}
     opts = {
-        # Looks at the real format list first, then picks (see _make_selector)
         "format": _make_selector(a, stats),
         "outtmpl": os.path.join(out, "%(title).150B [%(id)s].%(ext)s"),
         "noplaylist": bool(a.get("noplaylist", False)),
@@ -472,7 +454,7 @@ def start_download(a):
     return {"started": True}
 
 
-_fast_parts = {}     # job id -> temporary files of an aria2c-style download
+_fast_parts = {}                                                            
 
 
 def _fast_worker(job):
@@ -491,7 +473,7 @@ def _fast_worker(job):
     except segdl.Cancelled:
         _fast_parts.pop(jid, None)
         emit(type="cancelled")
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:                
         traceback.print_exc()
         text = str(e) if isinstance(e, segdl.DownloadFailed) else f"{type(e).__name__}: {e}"
         emit(type="error", text=text)
@@ -528,9 +510,7 @@ def drain_events(_a):
             return {"events": events}
 
 
-# --------------------------------------------------------------------------
-# updater: pulls yt-dlp + its pinned yt-dlp-ejs from PyPI, verifies SHA-256
-# --------------------------------------------------------------------------
+                                                                           
 def _pypi(name, version=None):
     path = f"{name}/{version}/json" if version else f"{name}/json"
     with urllib.request.urlopen(f"https://pypi.org/pypi/{path}", timeout=30) as r:
@@ -578,7 +558,7 @@ def update(_a):
         shutil.rmtree(tmp_dest)
 
     metadata = _install_wheel(meta, tmp_dest)
-    # Each yt-dlp release pins one exact yt-dlp-ejs version; install that one.
+                                                                              
     m = re.search(r"Requires-Dist:\s*yt-dlp-ejs\s*\(?==\s*([\w.]+)", metadata)
     if m:
         _install_wheel(_pypi("yt-dlp-ejs", m.group(1)), tmp_dest)
@@ -587,7 +567,6 @@ def update(_a):
     with open(os.path.join(root, "current.txt"), "w") as f:
         f.write(latest)
 
-    # keep the newest two installs, delete the rest
     import shutil
     olds = sorted(d for d in os.listdir(root)
                   if os.path.isdir(os.path.join(root, d)) and not d.endswith(".part"))

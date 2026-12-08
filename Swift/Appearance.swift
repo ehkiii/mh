@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Light / dark choice from Settings. "Default" follows the device.
+
 enum AppearanceMode: String, CaseIterable, Identifiable {
     case system, light, dark
 
@@ -14,7 +14,7 @@ enum AppearanceMode: String, CaseIterable, Identifiable {
         }
     }
 
-    /// nil means "don't override": follow the device setting.
+    
     var colorScheme: ColorScheme? {
         switch self {
         case .system: nil

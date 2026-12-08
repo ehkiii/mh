@@ -37,11 +37,11 @@ struct DownloadedView: View {
         }
         .onAppear { library.refresh() }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { library.refresh() }   // may have changed in the Files app
+            if phase == .active { library.refresh() }   
         }
     }
 
-    // MARK: list
+    
 
     private var list: some View {
         List(selection: $selection) {
@@ -91,7 +91,7 @@ struct DownloadedView: View {
         }
     }
 
-    // MARK: deleting
+    
 
     private func ask(_ files: [DownloadedFile]) {
         guard !files.isEmpty else { return }

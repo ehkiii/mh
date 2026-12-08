@@ -1,7 +1,6 @@
 #import "PythonBridge.h"
 #import <Python/Python.h>
 
-// Derived from the Python.h you build against, so it can never drift.
 #define PY_VER_STRING [NSString stringWithFormat:@"%d.%d", PY_MAJOR_VERSION, PY_MINOR_VERSION]
 
 static NSError *MakeError(NSString *message) {
@@ -27,7 +26,7 @@ static NSError *MakeError(NSString *message) {
     PyConfig config;
     PyConfig_InitIsolatedConfig(&config);
     config.buffered_stdio = 0;
-    config.write_bytecode = 1;          // speeds up launches after an yt-dlp update
+    config.write_bytecode = 1;          
     config.module_search_paths_set = 1;
 
     NSString *home = [resourcePath stringByAppendingPathComponent:@"python"];
@@ -41,8 +40,8 @@ static NSError *MakeError(NSString *message) {
     NSArray<NSString *> *paths = @[
         [NSString stringWithFormat:@"%@/lib/python%@", home, PY_VER_STRING],
         [NSString stringWithFormat:@"%@/lib/python%@/lib-dynload", home, PY_VER_STRING],
-        [resourcePath stringByAppendingPathComponent:@"app"],            // bridge.py
-        [resourcePath stringByAppendingPathComponent:@"app_packages"],   // yt_dlp, certifi, ...
+        [resourcePath stringByAppendingPathComponent:@"app"],            
+        [resourcePath stringByAppendingPathComponent:@"app_packages"],   
     ];
     for (NSString *p in paths) {
         wchar_t *wide = Py_DecodeLocale(p.UTF8String, NULL);
@@ -62,7 +61,7 @@ static NSError *MakeError(NSString *message) {
         return NO;
     }
 
-    // Release the GIL held by this thread so any thread can PyGILState_Ensure().
+    
     PyEval_SaveThread();
     return YES;
 }
