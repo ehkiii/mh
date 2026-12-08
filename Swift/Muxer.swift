@@ -12,7 +12,7 @@ enum MuxError: LocalizedError {
     }
 }
 
-
+/// Lossless merge of a video-only and an audio-only file (H.264 + AAC) into one mp4.
 enum Muxer {
     static func merge(video: URL, audio: URL, output: URL) async throws {
         let vAsset = AVURLAsset(url: video)

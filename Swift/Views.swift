@@ -1,8 +1,10 @@
 import SwiftUI
 
+// Requires iOS / iPadOS 26 and Xcode 26 (Liquid Glass APIs).
 
+// MARK: - Glass helpers
 
-
+/// Plain system background: light in light mode, dark in dark mode.
 struct AppBackground: View {
     var body: some View {
         Color(.systemGroupedBackground).ignoresSafeArea()
@@ -10,12 +12,14 @@ struct AppBackground: View {
 }
 
 extension View {
+    /// A padded plain card (no Liquid Glass).
     func plainCard(cornerRadius: CGFloat = 20) -> some View {
         self.padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(Color(.secondarySystemGroupedBackground), in: .rect(cornerRadius: cornerRadius))
     }
 
+    /// A padded Liquid Glass card.
     func glassCard(cornerRadius: CGFloat = 24, tint: Color? = nil, interactive: Bool = false) -> some View {
         var glass: Glass = .regular
         if let tint { glass = glass.tint(tint) }
@@ -27,8 +31,9 @@ extension View {
     }
 }
 
+/// Thin glass-style progress bar that glides between updates.
 struct GlassProgressBar: View {
-    let value: Double   
+    let value: Double   // 0...1
 
     var body: some View {
         Capsule()
@@ -49,10 +54,10 @@ struct GlassProgressBar: View {
     }
 }
 
-
+// MARK: - Root
 
 struct RootView: View {
-    enum AppTab: Hashable { case ytdlp, aria2, downloaded, settings }
+    enum AppTab: Hashable { case ytdlp, aria2, ffmpeg, downloaded, settings }
 
     @Environment(DownloadManager.self) private var manager
     @State private var tab: AppTab = .ytdlp
@@ -65,6 +70,9 @@ struct RootView: View {
             Tab("aria2c", systemImage: "bolt.circle", value: AppTab.aria2) {
                 NavigationStack { FastDownloadView() }
             }
+            Tab("FFmpeg", systemImage: "wand.and.rays", value: AppTab.ffmpeg) {
+                NavigationStack { FFmpegToolView() }
+            }
             Tab("Downloaded", systemImage: "checkmark.circle", value: AppTab.downloaded) {
                 NavigationStack { DownloadedView() }
             }
@@ -73,7 +81,7 @@ struct RootView: View {
                 NavigationStack { SettingsView() }
             }
         }
-        .tabViewStyle(.sidebarAdaptable)        
+        .tabViewStyle(.sidebarAdaptable)        // floating glass sidebar on iPad, tab bar on iPhone
         .tabBarMinimizeBehavior(.onScrollDown)
         .onChange(of: tab) { _, new in
             if new == .downloaded { manager.library.unseen = 0 }
@@ -84,7 +92,7 @@ struct RootView: View {
     }
 }
 
-
+// MARK: - Downloads
 
 struct DownloadsView: View {
     @Environment(DownloadManager.self) private var manager
@@ -206,16 +214,21 @@ struct DownloadRow: View {
                 if item.totalBytes != nil {
                     GlassProgressBar(value: item.progress)
                 } else {
-                    ProgressView().progressViewStyle(.linear)   
+                    ProgressView().progressViewStyle(.linear)   // size unknown
                 }
                 Text(detail)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
             case .merging:
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text("Merging video and audio…").font(.caption).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text(item.stage ?? "Processing…").font(.caption).foregroundStyle(.secondary)
+                    }
+                    if let p = item.processing, p > 0 {
+                        GlassProgressBar(value: p)
+                    }
                 }
             case .finished:
                 Label("Saved to Files › SealPad › Downloads", systemImage: "checkmark.circle.fill")
@@ -236,7 +249,7 @@ struct DownloadRow: View {
     }
 
     @ViewBuilder private var trailingControl: some View {
-        if item.isActive && item.state != .merging {
+        if item.isActive {
             Button("Cancel", systemImage: "xmark.circle.fill") { manager.cancel(item.id) }
                 .labelStyle(.iconOnly)
                 .font(.title2)
@@ -292,15 +305,16 @@ struct DownloadRow: View {
     }
 }
 
+// MARK: - Preview + choose what to download
 
-
+/// One opening of the preview sheet. A fresh id each time means a fresh sheet with the right link.
 struct PreviewRequest: Identifiable {
     let id = UUID()
     let url: String
 }
 
 struct Choice: Identifiable {
-    let id: String          
+    let id: String          // yt-dlp format id
     let title: String
     let subtitle: String
     let size: Int?
@@ -336,6 +350,7 @@ struct PreviewSheet: View {
     @State private var info: MediaInfo?
     @State private var error: String?
     @State private var mode: DownloadMode = .video
+    @State private var audioFormat: AudioFormat = .original
 
     var body: some View {
         NavigationStack {
@@ -372,7 +387,7 @@ struct PreviewSheet: View {
         catch { self.error = error.localizedDescription }
     }
 
-    
+    // MARK: content
 
     @ViewBuilder private func content(_ info: MediaInfo) -> some View {
         GlassEffectContainer(spacing: 14) {
@@ -386,6 +401,8 @@ struct PreviewSheet: View {
                         ForEach(DownloadMode.allCases) { Text($0.title).tag($0) }
                     }
                     .pickerStyle(.segmented)
+
+                    if mode == .audio { saveAsRow }
 
                     let result = choices(info)
                     if result.ok.isEmpty { nothingCard(info) }
@@ -461,7 +478,7 @@ struct PreviewSheet: View {
     private func nothingCard(_ info: MediaInfo) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Nothing this app can save here").font(.headline)
-            Text("Everything yt-dlp found needs ffmpeg or isn't a direct download. See the list below.")
+            Text("Everything yt-dlp found needs a converter this build doesn't have, or isn't a direct download. See the list below.")
                 .font(.footnote).foregroundStyle(.secondary)
             if let w = info.warnings, !w.isEmpty {
                 ForEach(w, id: \.self) { Text($0).font(.caption2).foregroundStyle(.secondary) }
@@ -473,7 +490,8 @@ struct PreviewSheet: View {
     private func choiceRow(_ c: Choice, info: MediaInfo) -> some View {
         Button {
             manager.start(url: url, mode: mode, formatID: c.id, formatHeight: c.height,
-                          title: info.title, noPlaylist: true)
+                          title: info.title, audio: mode == .audio ? audioFormat : .original,
+                          noPlaylist: true)
             finish()
         } label: {
             HStack(spacing: 12) {
@@ -496,7 +514,7 @@ struct PreviewSheet: View {
     }
 
     private func blockedSection(_ items: [Choice]) -> some View {
-        DisclosureGroup("Also available, but needs ffmpeg (\(items.count))") {
+        DisclosureGroup("Also available, but can't be saved here (\(items.count))") {
             VStack(spacing: 10) {
                 ForEach(items) { c in
                     HStack {
@@ -517,10 +535,44 @@ struct PreviewSheet: View {
         .glassCard(cornerRadius: 20)
     }
 
-    
+    // MARK: audio format
+
+    private var availableAudioFormats: [AudioFormat] {
+        AudioFormat.allCases.filter { format in
+            switch format {
+            case .original, .m4a: return true
+            case .mp3: return FFmpegTool.canMakeMP3
+            case .flac, .wav: return FFmpegTool.isAvailable
+            }
+        }
+    }
+
+    private var saveAsRow: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Save as").font(.subheadline.bold())
+                Spacer()
+                Picker("Save as", selection: $audioFormat) {
+                    ForEach(availableAudioFormats) { Text($0.title).tag($0) }
+                }
+                .pickerStyle(.menu)
+            }
+            if !FFmpegTool.isAvailable {
+                Text("Converting to MP3, FLAC or WAV needs FFmpeg, which isn't part of this build.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .glassCard(cornerRadius: 20)
+    }
+
+    // MARK: building the list
 
     private func choices(_ info: MediaInfo) -> (ok: [Choice], blocked: [Choice]) {
-        let aac = info.formats.filter { $0.isAAC }.max { $0.audioRate < $1.audioRate }
+        let ffmpeg = FFmpegTool.isAvailable
+        let webAudio = info.formats.filter { $0.hasAudio && !$0.hasVideo && $0.isHTTP }
+        let aac = webAudio.filter { $0.isAAC }.max { $0.audioRate < $1.audioRate }
+        let bestAudio = webAudio.max { $0.audioRate < $1.audioRate }
+        let containerPref = UserDefaults.standard.string(forKey: "mergeContainer") ?? "auto"
         var ok: [Choice] = []
         var blocked: [Choice] = []
 
@@ -531,12 +583,29 @@ struct PreviewSheet: View {
             }
             for f in videos {
                 let merged = !f.hasAudio
-                let saveable = f.isHTTP && (!merged || (f.isMuxableVideo && aac != nil))
+                // the audio that gets merged in (the same rule bridge.py uses)
+                let audio = ffmpeg ? ((f.isMP4Family ? aac : nil) ?? (containerPref == "mp4" ? aac : bestAudio)) : aac
+                let saveable: Bool
+                if !f.isHTTP { saveable = false }
+                else if !merged { saveable = true }
+                else if ffmpeg { saveable = audio != nil }
+                else { saveable = f.isMuxableVideo && aac != nil }
+
                 var size = f.filesize
-                if merged, let s = size { size = s + (aac?.filesize ?? 0) }
-                let subtitle = [f.ext?.uppercased(), f.codecName, merged ? "merged with audio" : nil]
-                    .compactMap { $0 }.joined(separator: " · ")
-                let choice = Choice(id: f.id, title: f.heightLabel, subtitle: subtitle, size: size, height: f.height)
+                if merged, let s = size { size = s + (audio?.filesize ?? 0) }
+
+                var parts: [String?] = [f.ext?.uppercased(), f.codecName]
+                if merged {
+                    if ffmpeg {
+                        let mp4 = f.isMP4Family && audio?.isAAC == true && containerPref != "mkv"
+                        parts.append("merged → " + (mp4 ? "MP4" : "MKV"))
+                    } else {
+                        parts.append("merged with audio")
+                    }
+                }
+                let choice = Choice(id: f.id, title: f.heightLabel,
+                                    subtitle: parts.compactMap { $0 }.joined(separator: " · "),
+                                    size: size, height: f.height)
                 if saveable { ok.append(choice) } else { blocked.append(choice) }
             }
         case .audio:
@@ -546,11 +615,19 @@ struct PreviewSheet: View {
             for f in audios {
                 var title = f.ext?.uppercased() ?? "Audio"
                 if f.audioRate > 0 { title += " · \(Int(f.audioRate)) kbps" }
-                let subtitle = [f.codecName, f.note].compactMap { $0 }.joined(separator: " · ")
-                let choice = Choice(id: f.id, title: title, subtitle: subtitle, size: f.filesize)
+                var parts: [String?] = [f.codecName, f.note]
+                // what it becomes if a conversion is chosen
+                if ffmpeg, audioFormat != .original, !(audioFormat == .m4a && f.isAAC) {
+                    parts.append("→ \(audioFormat.title)")
+                }
+                let choice = Choice(id: f.id, title: title,
+                                    subtitle: parts.compactMap { $0 }.joined(separator: " · "), size: f.filesize)
                 if f.isHTTP { ok.append(choice) } else { blocked.append(choice) }
             }
-            blocked.append(Choice(id: "mp3", title: "MP3", subtitle: "Converting to MP3 needs ffmpeg", size: nil))
+            if !FFmpegTool.canMakeMP3 {
+                blocked.append(Choice(id: "mp3", title: "MP3",
+                                      subtitle: "Needs FFmpeg with MP3 support (not in this build)", size: nil))
+            }
         }
         return (ok, blocked)
     }
@@ -567,12 +644,16 @@ struct PreviewSheet: View {
     }
 }
 
-
+// MARK: - Settings
 
 struct SettingsView: View {
     @Environment(DownloadManager.self) private var manager
     @AppStorage("customArgs") private var customArgs = ""
     @AppStorage("appearance") private var appearance = AppearanceMode.system.rawValue
+    @AppStorage("embedThumbnail") private var embedThumbnail = true
+    @AppStorage("embedMetadata") private var embedMetadata = true
+    @AppStorage("mergeContainer") private var mergeContainer = "auto"
+    @AppStorage("mp3Bitrate") private var mp3Bitrate = 192
 
     var body: some View {
         ScrollView {
@@ -608,6 +689,32 @@ struct SettingsView: View {
                         }
                         if let err = manager.bootError {
                             Text(err).font(.footnote).foregroundStyle(.red)
+                        }
+                    }
+                    .plainCard()
+
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("FFmpeg").font(.headline)
+                        Text(FFmpegTool.version).font(.footnote).foregroundStyle(.secondary)
+                        if FFmpegTool.isAvailable {
+                            Toggle("Embed thumbnail as cover art", isOn: $embedThumbnail)
+                            Toggle("Embed metadata (title, artist, date)", isOn: $embedMetadata)
+                            Picker("Video container", selection: $mergeContainer) {
+                                Text("Auto").tag("auto")
+                                Text("MP4").tag("mp4")
+                                Text("MKV").tag("mkv")
+                            }
+                            .pickerStyle(.segmented)
+                            if FFmpegTool.canMakeMP3 {
+                                Picker("MP3 quality", selection: $mp3Bitrate) {
+                                    ForEach([128, 192, 256, 320], id: \.self) { Text("\($0) kbps").tag($0) }
+                                }
+                            }
+                            Text("Auto uses MP4 for H.264 or AV1 video with AAC audio and MKV for anything else (VP9, Opus). Cover art is added to MP4, M4A and MP3 files.")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        } else {
+                            Text("FFmpeg isn't part of this build, so merging is limited to H.264 video with AAC audio, and there is no audio conversion or cover art.")
+                                .font(.footnote).foregroundStyle(.secondary)
                         }
                     }
                     .plainCard()

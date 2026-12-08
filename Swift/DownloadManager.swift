@@ -14,13 +14,27 @@ enum VideoQuality: Int, CaseIterable, Identifiable {
 }
 
 enum AudioFormat: String, CaseIterable, Identifiable {
-    case m4a, original
+    case original, m4a, mp3, flac, wav
     var id: String { rawValue }
-    var title: String { self == .m4a ? "M4A (AAC)" : "Best quality (Opus/WebM)" }
+
+    var title: String {
+        switch self {
+        case .original: "Original (no conversion)"
+        case .m4a: "M4A (AAC)"
+        case .mp3: "MP3"
+        case .flac: "FLAC (lossless)"
+        case .wav: "WAV (uncompressed)"
+        }
+    }
+
+    /// Converting into this format needs FFmpeg.
+    var needsFFmpeg: Bool { self == .mp3 || self == .flac || self == .wav }
 }
 
+/// Which engine runs a download.
 enum DownloadKind { case ytdlp, aria2 }
 
+/// Everything needed to start (or retry) a download.
 struct DownloadRequest {
     var url: String
     var mode: DownloadMode
@@ -42,17 +56,19 @@ struct DownloadItem: Identifiable {
     var state: State = .starting
     var progress: Double = 0
     var downloadedBytes: Int64 = 0
-    var totalBytes: Int64?          
+    var totalBytes: Int64?          // nil = size unknown (shows an indeterminate bar)
     var speed: Double?
     var eta: Int?
-    var part: String?               
-    var itemIndex: Int?             
+    var part: String?               // "video" / "audio" while downloading a merged pair
+    var itemIndex: Int?             // playlist position
     var itemCount: Int?
     var files: [String] = []
     var message: String?
     var request: DownloadRequest?
     var kind: DownloadKind = .ytdlp
-    var connections: Int?           
+    var connections: Int?           // aria2c-style downloads: connections in use right now
+    var stage: String?              // what the post-processing step is doing right now
+    var processing: Double?         // 0...1 while FFmpeg works
 
     var isActive: Bool { state == .starting || state == .downloading || state == .merging }
 }
@@ -78,8 +94,15 @@ struct FormatInfo: Identifiable, Decodable, Hashable {
 
     var hasVideo: Bool { vcodec != nil && vcodec != "none" }
     var hasAudio: Bool { acodec != nil && acodec != "none" }
+    /// Plain https download (not an HLS/DASH manifest)
     var isHTTP: Bool { proto == nil || proto == "https" || proto == "http" }
+    /// H.264, HEVC or AV1: fits in an MP4 file.
+    var isMP4Family: Bool {
+        guard let c = vcodec?.lowercased() else { return false }
+        return ["avc1", "h264", "hev1", "hvc1", "hevc", "av01"].contains { c.hasPrefix($0) }
+    }
     var isAAC: Bool { hasAudio && !hasVideo && ext == "m4a" && isHTTP }
+    /// H.264 video-only mp4: can be merged with AAC audio on the device (no ffmpeg).
     var isMuxableVideo: Bool {
         hasVideo && !hasAudio && ext == "mp4" && isHTTP && (vcodec?.hasPrefix("avc1") ?? false)
     }
@@ -110,8 +133,9 @@ final class DownloadManager {
     var updateStatus = ""
     var isUpdating = false
     private var polling = false
+    private var processingFlags: [String: CancelFlag] = [:]
 
-    
+    // MARK: boot / info
 
     func boot() async {
         library.refresh()
@@ -130,7 +154,7 @@ final class DownloadManager {
         return try JSONDecoder().decode(MediaInfo.self, from: data)
     }
 
-    
+    // MARK: downloads
 
     func start(url: String, mode: DownloadMode, formatID: String? = nil, formatHeight: Int? = nil,
                title: String? = nil, quality: VideoQuality = .best, audio: AudioFormat = .m4a,
@@ -139,12 +163,14 @@ final class DownloadManager {
                                title: title, quality: quality, audio: audio, noPlaylist: noPlaylist))
     }
 
+    /// Runs the same request again after a failure or cancel.
     func retry(_ id: String) {
         guard let request = items.first(where: { $0.id == id })?.request else { return }
         items.removeAll { $0.id == id }
         launch(request)
     }
 
+    /// A plain file link, downloaded over several connections at once (aria2c style).
     func startFast(url: String, connections: Int) {
         launch(DownloadRequest(url: url, mode: .video, kind: .aria2, connections: connections))
     }
@@ -171,6 +197,9 @@ final class DownloadManager {
                 "max_height": request.quality.rawValue,
                 "audio_format": request.audio.rawValue,
                 "noplaylist": request.noPlaylist,
+                "ffmpeg": FFmpegTool.isAvailable,
+                "container": UserDefaults.standard.string(forKey: "mergeContainer") ?? "auto",
+                "mp3_bitrate": UserDefaults.standard.object(forKey: "mp3Bitrate") as? Int ?? 192,
                 "custom_args": UserDefaults.standard.string(forKey: "customArgs") ?? "",
             ]
             if let id = request.formatID { payload["format_id"] = id }
@@ -188,7 +217,7 @@ final class DownloadManager {
         }
     }
 
-    
+    /// Removes an item from the queue. Active ones are cancelled; half-downloaded files are deleted.
     func discard(_ id: String) {
         guard let item = items.first(where: { $0.id == id }) else { return }
         if item.isActive { cancel(id) }
@@ -199,10 +228,11 @@ final class DownloadManager {
     }
 
     func cancel(_ id: String) {
+        processingFlags[id]?.set()
         Task { _ = try? await Py.call("cancel", ["id": id]) }
     }
 
-    
+    /// A download is complete: it leaves the queue and appears in the Downloaded tab.
     private func finish(id: String, count: Int) {
         items.removeAll { $0.id == id }
         library.refresh()
@@ -217,7 +247,7 @@ final class DownloadManager {
     private func startPolling() {
         guard !polling else { return }
         polling = true
-        UIApplication.shared.isIdleTimerDisabled = true   
+        UIApplication.shared.isIdleTimerDisabled = true   // iOS suspends us if the screen locks
         Task {
             while items.contains(where: { $0.isActive }) {
                 if let data = try? await Py.call("drain_events"),
@@ -235,16 +265,21 @@ final class DownloadManager {
     private func apply(_ event: [String: Any]) {
         guard let id = event["id"] as? String, let type = event["type"] as? String else { return }
 
-        
-        if type == "done", event["merge"] as? Bool == true,
-           let files = event["files"] as? [String], files.count >= 2 {
-            update(id) { $0.state = .merging; $0.progress = 1; $0.files = files }
-            Task { await merge(id: id, files: files) }
-            return
-        }
         if type == "done" {
             let files = event["files"] as? [String] ?? []
-            finish(id: id, count: max(files.count, 1))
+            let jobs = (event["jobs"] as? [[String: Any]] ?? []).compactMap(PostJob.init)
+            if jobs.contains(where: needsWork) {
+                update(id) {
+                    $0.state = .merging
+                    $0.progress = 1
+                    $0.files = files
+                    $0.processing = 0
+                    $0.stage = "Finishing…"
+                }
+                Task { await postProcess(id: id, jobs: jobs) }
+            } else {
+                finish(id: id, count: max(files.count, 1))
+            }
             return
         }
         update(id) { item in
@@ -253,7 +288,7 @@ final class DownloadManager {
                 item.state = .downloading
                 if let t = event["title"] as? String { item.title = t }
 
-                
+                // next item of a playlist: start the bar over
                 let index = event["item"] as? Int
                 if index != item.itemIndex {
                     item.progress = 0
@@ -268,6 +303,7 @@ final class DownloadManager {
                 if let done = event["downloaded"] as? Double { item.downloadedBytes = Int64(done) }
                 if let total = event["total"] as? Double, total > 0 {
                     item.totalBytes = Int64(total)
+                    // never move backwards
                     item.progress = max(item.progress, min(Double(item.downloadedBytes) / total, 1))
                 } else {
                     item.totalBytes = nil
@@ -286,34 +322,160 @@ final class DownloadManager {
         }
     }
 
-    private func merge(id: String, files: [String]) async {
-        let urls = files.map { URL(fileURLWithPath: $0) }
-        guard let audio = urls.first(where: { ["m4a", "aac"].contains($0.pathExtension.lowercased()) }),
-              let video = urls.first(where: { $0 != audio }) else {
-            update(id) { $0.state = .failed; $0.message = "Couldn't tell which downloaded file is video and which is audio." }
-            return
-        }
-        let base = video.deletingPathExtension().lastPathComponent
-            .replacingOccurrences(of: #"\.f[0-9A-Za-z_-]+$"#, with: "", options: .regularExpression)
-        let output = video.deletingLastPathComponent().appendingPathComponent(base + ".mp4")
-        library.inFlight.insert(output.lastPathComponent)   
-        do {
-            try await Muxer.merge(video: video, audio: audio, output: output)
-            try? FileManager.default.removeItem(at: video)
-            try? FileManager.default.removeItem(at: audio)
-            library.inFlight.remove(output.lastPathComponent)
-            finish(id: id, count: 1)
-        } catch {
-            library.inFlight.remove(output.lastPathComponent)
-            try? FileManager.default.removeItem(at: output)   
-            update(id) {
-                $0.state = .failed
-                $0.message = "Merge failed: \(error.localizedDescription). The separate video and audio files are still in Downloads."
-            }
+    // MARK: post-processing: merge, convert, cover art and tags
+
+    private var embedMetadata: Bool { UserDefaults.standard.object(forKey: "embedMetadata") as? Bool ?? true }
+    private var embedCover: Bool { UserDefaults.standard.object(forKey: "embedThumbnail") as? Bool ?? true }
+
+    private func needsWork(_ job: PostJob) -> Bool {
+        switch job.kind {
+        case .merge:
+            return true                                   // FFmpeg, or AVFoundation when FFmpeg isn't built in
+        case .convert:
+            return FFmpegTool.isAvailable
+        case .tag:
+            let ext = URL(fileURLWithPath: job.files[0]).pathExtension.lowercased()
+            return FFmpegTool.isAvailable && (embedMetadata || embedCover)
+                && ["mp4", "m4v", "m4a", "mp3"].contains(ext)
         }
     }
 
-    
+    private func postProcess(id: String, jobs: [PostJob]) async {
+        let flag = CancelFlag()
+        processingFlags[id] = flag
+        defer { processingFlags[id] = nil }
+
+        for (index, job) in jobs.enumerated() {
+            guard needsWork(job) else { continue }
+            if flag.isSet {
+                discardInputs(of: jobs[index...])
+                update(id) { $0.state = .cancelled }
+                return
+            }
+            update(id) {
+                $0.state = .merging
+                $0.stage = Self.stage(for: job, index: index, count: jobs.count)
+                $0.processing = 0
+            }
+            do {
+                try await process(job, id: id, flag: flag)
+            } catch let error as NSError where error.domain == "SPFFmpeg" && error.code == SPFFmpegCancelledCode {
+                discardInputs(of: jobs[index...])
+                update(id) { $0.state = .cancelled }
+                return
+            } catch {
+                update(id) {
+                    $0.state = .failed
+                    $0.message = "\(error.localizedDescription). The downloaded files are still in the Downloads folder."
+                }
+                return
+            }
+        }
+        finish(id: id, count: max(jobs.count, 1))
+    }
+
+    private func discardInputs(of jobs: ArraySlice<PostJob>) {
+        for job in jobs {
+            for file in job.files { try? FileManager.default.removeItem(atPath: file) }
+        }
+    }
+
+    private static func stage(for job: PostJob, index: Int, count: Int) -> String {
+        let prefix = count > 1 ? "\(index + 1)/\(count) · " : ""
+        switch job.kind {
+        case .merge: return prefix + "Merging video and audio…"
+        case .tag: return prefix + "Adding cover and tags…"
+        case .convert:
+            let name = ["mp3": "MP3", "aac": "M4A", "flac": "FLAC", "wav": "WAV"][job.convertTo ?? ""] ?? "audio"
+            return prefix + "Converting to \(name)…"
+        }
+    }
+
+    /// "Title [id].f137" -> "Title [id]"
+    private static func cleanBase(_ url: URL) -> String {
+        url.deletingPathExtension().lastPathComponent
+            .replacingOccurrences(of: #"\.f[0-9A-Za-z_-]+$"#, with: "", options: .regularExpression)
+    }
+
+    /// FFmpeg encoder and file extension for a conversion target.
+    private static func encoder(for target: String?) -> (name: String, ext: String)? {
+        switch target {
+        case "mp3": return ("libmp3lame", "mp3")
+        case "aac": return ("aac", "m4a")
+        case "flac": return ("flac", "flac")
+        case "wav": return ("pcm_s16le", "wav")
+        default: return nil
+        }
+    }
+
+    /// The thumbnail as a JPEG file (any image type iOS can read: WebP too), or nil.
+    private static func fetchCover(_ urlString: String?) async -> URL? {
+        guard let urlString, let url = URL(string: urlString) else { return nil }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 15
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let image = UIImage(data: data),
+              let jpeg = image.jpegData(compressionQuality: 0.92) else { return nil }
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("cover-\(UUID().uuidString).jpg")
+        do { try jpeg.write(to: file) } catch { return nil }
+        return file
+    }
+
+    private func process(_ job: PostJob, id: String, flag: CancelFlag) async throws {
+        let inputs = job.files.map { URL(fileURLWithPath: $0) }
+        let dir = inputs[0].deletingLastPathComponent()
+        let base = Self.cleanBase(inputs[0])
+        let tags = embedMetadata ? job.meta : [:]
+        let cover = embedCover ? await Self.fetchCover(job.thumbnail) : nil
+        defer { if let cover { try? FileManager.default.removeItem(at: cover) } }
+
+        let report: @Sendable (Double) -> Void = { [weak self] fraction in
+            Task { @MainActor in self?.update(id) { $0.processing = fraction } }
+        }
+        let fm = FileManager.default
+
+        switch job.kind {
+        case .merge:
+            let output = dir.appendingPathComponent("\(base).\(job.container == "mkv" ? "mkv" : "mp4")")
+            library.inFlight.insert(output.lastPathComponent)          // hide the half-written file
+            defer { library.inFlight.remove(output.lastPathComponent) }
+            if FFmpegTool.isAvailable {
+                try await FFmpegTool.run(inputs: inputs, output: output, cover: cover,
+                                         metadata: tags, cancel: flag, progress: report)
+            } else {
+                try await Muxer.merge(video: inputs[0], audio: inputs[1], output: output)   // H.264 + AAC only
+            }
+            for file in inputs { try? fm.removeItem(at: file) }
+
+        case .convert:
+            guard let target = Self.encoder(for: job.convertTo) else {
+                throw NSError(domain: "SealPad", code: 1,
+                              userInfo: [NSLocalizedDescriptionKey: "Unknown audio format"])
+            }
+            let final = dir.appendingPathComponent("\(base).\(target.ext)")
+            let temp = dir.appendingPathComponent("\(base).processing.\(target.ext)")
+            library.inFlight.insert(temp.lastPathComponent)
+            defer { library.inFlight.remove(temp.lastPathComponent) }
+            try await FFmpegTool.run(inputs: [inputs[0]], output: temp, audioEncoder: target.name,
+                                     bitrate: job.bitrate, cover: cover, metadata: tags,
+                                     cancel: flag, progress: report)
+            try? fm.removeItem(at: inputs[0])
+            try? fm.removeItem(at: final)
+            try fm.moveItem(at: temp, to: final)
+
+        case .tag:
+            let ext = inputs[0].pathExtension
+            let temp = dir.appendingPathComponent("\(base).processing.\(ext)")
+            library.inFlight.insert(temp.lastPathComponent)
+            defer { library.inFlight.remove(temp.lastPathComponent) }
+            try await FFmpegTool.run(inputs: [inputs[0]], output: temp, cover: cover,
+                                     metadata: tags, cancel: flag, progress: report)
+            _ = try fm.replaceItemAt(inputs[0], withItemAt: temp)
+        }
+    }
+
+    // MARK: yt-dlp updater
 
     func checkForUpdates() {
         guard !isUpdating else { return }
