@@ -89,6 +89,7 @@ build_ffmpeg() {
     --disable-programs --disable-doc --disable-debug
     --disable-autodetect --enable-zlib --enable-iconv
     --enable-videotoolbox --enable-audiotoolbox
+    --disable-avdevice     # capture devices: macOS-only code (AudioDeviceID...) that can't compile for iOS
     --disable-network
   )
   [ "$asm" = off ] && args+=(--disable-asm)
@@ -102,7 +103,12 @@ build_ffmpeg() {
     tail -n 60 ffbuild/config.log || true
     return 1
   fi
-  make -j"$JOBS" && make install
+  if ! make -j"$JOBS" > "$WORK/make.log" 2>&1; then
+    echo "---- make failed. First compiler errors:"
+    grep -m 12 -B1 -A4 -E "error:|Error [0-9]" "$WORK/make.log" || tail -n 40 "$WORK/make.log"
+    return 1
+  fi
+  make install > "$WORK/install.log" 2>&1 || { tail -n 30 "$WORK/install.log"; return 1; }
 }
 
 if   build_ffmpeg on  yes; then USED_EXT=yes
