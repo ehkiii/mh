@@ -12,19 +12,23 @@ enum PyError: LocalizedError {
     }
 }
 
+/// Thin async wrapper: every call is `bridge.<function>(json) -> json`.
 enum Py {
-    private static let queue = DispatchQueue(label: "sealpad.python", attributes: .concurrent)
+    private static let queue = DispatchQueue(label: "reis.python", attributes: .concurrent)
     private static let lock = NSLock()
     nonisolated(unsafe) private static var started = false
 
     static var supportDir: URL {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        let dir = base.appendingPathComponent("SealPad", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let fm = FileManager.default
+        let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let dir = base.appendingPathComponent("Reis", isDirectory: true)
+        let old = base.appendingPathComponent("SealPad", isDirectory: true)      // the app's former name: keep its data
+        if !fm.fileExists(atPath: dir.path), fm.fileExists(atPath: old.path) { try? fm.moveItem(at: old, to: dir) }
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }
 
-    
+    /// Visible in the Files app thanks to UIFileSharingEnabled.
     static var downloadsDir: URL {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let dir = docs.appendingPathComponent("Downloads", isDirectory: true)
