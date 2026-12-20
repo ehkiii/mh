@@ -10,6 +10,10 @@ on:
       python_minor:
         description: "Python minor version to embed"
         default: "3.15"
+      with_ffmpeg:
+        description: "Build FFmpeg into the app"
+        type: boolean
+        default: true
 
 concurrency:
   group: build-${{ github.ref }}
@@ -17,9 +21,9 @@ concurrency:
 
 jobs:
   build:
-
+    # If this label isn't available on your account, try macos-latest.
     runs-on: macos-26
-    timeout-minutes: 45
+    timeout-minutes: 120
     env:
       PY_MINOR: ${{ inputs.python_minor || '3.15' }}
 
@@ -40,6 +44,17 @@ jobs:
           path: Python.xcframework
           key: py-xcframework-${{ env.PY_MINOR }}-${{ github.run_id }}
           restore-keys: py-xcframework-${{ env.PY_MINOR }}-
+
+      - name: Cache FFmpeg libraries
+        if: ${{ github.event.inputs.with_ffmpeg != 'false' }}
+        uses: actions/cache@v4
+        with:
+          path: ffmpeg-ios
+          key: ffmpeg-ios-${{ runner.os }}-${{ hashFiles('scripts/build_ffmpeg.sh') }}
+
+      - name: Build FFmpeg for iOS
+        if: ${{ github.event.inputs.with_ffmpeg != 'false' }}
+        run: ./scripts/build_ffmpeg.sh
 
       - name: Bootstrap (Python runtime, packages, Xcode project)
         run: ./scripts/bootstrap.sh

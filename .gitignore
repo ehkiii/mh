@@ -10,3 +10,5 @@ Payload/
 *.ipa
 .DS_Store
 xcuserdata/
+ffmpeg-ios/
+__pycache__/

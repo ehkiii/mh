@@ -1,0 +1,4 @@
+// FFmpeg is optional. scripts/build_ffmpeg.sh writes ffmpeg-ios/ffmpeg.xcconfig with the header and
+// library paths; if that file doesn't exist the app builds without FFmpeg (merging then falls back
+// to AVFoundation, and conversion / cover art are switched off).
+#include? "../ffmpeg-ios/ffmpeg.xcconfig"

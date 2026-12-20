@@ -12,6 +12,7 @@ enum PyError: LocalizedError {
     }
 }
 
+/// Thin async wrapper: every call is `bridge.<function>(json) -> json`.
 enum Py {
     private static let queue = DispatchQueue(label: "sealpad.python", attributes: .concurrent)
     private static let lock = NSLock()
@@ -24,7 +25,7 @@ enum Py {
         return dir
     }
 
-    
+    /// Visible in the Files app thanks to UIFileSharingEnabled.
     static var downloadsDir: URL {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let dir = docs.appendingPathComponent("Downloads", isDirectory: true)
