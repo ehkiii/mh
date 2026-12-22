@@ -1,6 +1,6 @@
 import SwiftUI
 
-
+/// Download any file from a link over several connections at once (aria2c style).
 struct FastDownloadView: View {
     @Environment(DownloadManager.self) private var manager
     @AppStorage("fastConnections") private var connections = 8
@@ -17,7 +17,7 @@ struct FastDownloadView: View {
             VStack(spacing: 20) {
                 inputArea
 
-                GlassEffectContainer(spacing: 14) {
+                Group {
                     VStack(spacing: 14) {
                         if queue.isEmpty {
                             VStack(spacing: 8) {
@@ -43,7 +43,7 @@ struct FastDownloadView: View {
     }
 
     private var inputArea: some View {
-        GlassEffectContainer(spacing: 14) {
+        Group {
             VStack(spacing: 14) {
                 HStack(spacing: 10) {
                     Image(systemName: "link").foregroundStyle(.secondary)

@@ -1,7 +1,7 @@
 import SwiftUI
 
 @main
-struct SealPadApp: App {
+struct ReisApp: App {
     @State private var manager = DownloadManager()
     @AppStorage("appearance") private var appearance = AppearanceMode.system.rawValue
 
